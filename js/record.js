@@ -356,7 +356,8 @@ export class Recorder {
     this.noSignalMs = 0;       // 완전 무신호가 이어진 시간
     this._sigAlerted = false;  // 무신호 경고를 이미 띄웠는가
     this._levelTimer = null;
-    this.onPart = null;        // (chunk, index) => void  — 로컬 적립용
+    this.onPart = null;        // (chunk, index, tag) => void  — 로컬 적립용
+    this._recTag = 0;          // 녹음기 회전 번호(part id 충돌 방지)
     this.onSignalAlert = null; // ({ ms, track }) => void — 마이크 신호 끊김 알림
 
     /* 상태 알림: { wake, vad, speaking, speechSec, state } */
@@ -774,16 +775,18 @@ export class Recorder {
      녹음기마다 자기 배열만 갖게 해 섞임을 원천적으로 막는다. */
   _makeRecorder(stream) {
     const chunks = [];
+    const tag = ++this._recTag;      // v1.8: 회전마다 다른 태그 — part id 충돌 방지
     let rec;
     try {
       rec = new MediaRecorder(stream, this.mime ? { mimeType: this.mime, audioBitsPerSecond: 64000 } : undefined);
     } catch {
       rec = new MediaRecorder(stream);
     }
+    try { rec._hemoryTag = tag; } catch {}
     rec.ondataavailable = (e) => {
       if (e.data && e.data.size) {
         chunks.push(e.data);
-        try { this.onPart?.(e.data, chunks.length); } catch {}
+        try { this.onPart?.(e.data, chunks.length, tag); } catch {}
       }
     };
     return { rec, chunks };
@@ -800,6 +803,7 @@ export class Recorder {
     const maxRms = this.maxRms;
     const silentAlerted = this._sigAlerted;
     const prev = this.rec;
+    const prevTag = prev._hemoryTag || 1;
     const prevChunks = this.chunks;
     await new Promise((resolve) => {
       let done = false;
@@ -827,7 +831,7 @@ export class Recorder {
     this.state = "recording";
     if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
     this._notify();
-    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted };
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };
   }
 
   async stop() {
@@ -837,6 +841,7 @@ export class Recorder {
     const speech = this.vad ? Math.min(this.speechSec, duration) : null;
     const from = this.vad ? (this.speechFromSec ?? 0) : null;
     const rec = this.rec;
+    const recTag = rec._hemoryTag || 1;
     /* v1.7: 꼬리 청크가 늦게 와서 잘리는 일을 줄이려고 4초까지 기다린다.
        그래도 오지 않으면 그때까지 담긴 것으로 저장하고 truncated 로 표시한다. */
     let truncated = false;
@@ -860,7 +865,7 @@ export class Recorder {
     this.state = "done";
     this._teardown();
     this._notify();
-    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, truncated };
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, truncated, tag: recTag };
   }
 
   cancel() {

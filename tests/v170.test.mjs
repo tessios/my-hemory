@@ -168,13 +168,14 @@ test("UI: 업로드 대기 배지와 마이크 레벨 미터가 있고 스타일
   assert.match(appSrc, /class="fc-meter"/);
 });
 
-test("버전은 v1.7.0 으로 일치한다", () => {
-  assert.equal(versionJson.version, "1.7.0");
-  assert.match(configSrc, /version: "1\.7\.0"/);
-  assert.match(swSrc, /hemory-v1\.7\.0/);
-  assert.match(indexSrc, /app\.css\?v=1\.7\.0/);
-  assert.match(indexSrc, /js\/app\.js\?v=1\.7\.0/);
-  assert.match(readme, /\*\*v1\.7\.0\*\*/);
+test("v1.7.0 배포 시점의 버전 표기 형식은 그대로다(이후 버전에서 문자열만 올라간다)", () => {
+  const v = versionJson.version.split(".").map(Number);
+  assert.ok(v[0] >= 1 && v[1] >= 7, `버전이 1.7.0 이상이어야 한다: ${versionJson.version}`);
+  assert.match(configSrc, new RegExp(`version: "${versionJson.version.replace(/\./g, "\\.")}"`));
+  assert.match(swSrc, new RegExp(`hemory-v${versionJson.version.replace(/\./g, "\\.")}`));
+  assert.match(indexSrc, new RegExp(`app\\.css\\?v=${versionJson.version.replace(/\./g, "\\.")}`));
+  assert.match(indexSrc, new RegExp(`js/app\\.js\\?v=${versionJson.version.replace(/\./g, "\\.")}`));
+  assert.match(readme, /\*\*v1\.[78]\.0\*\*/);
 });
 
 /* ── ② 실제 모듈 동작 — getUserMedia 중복 호출·허용 기억 ─────────────────

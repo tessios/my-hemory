@@ -12,6 +12,9 @@ import {
   timelineFlow, weekDays, dateKeyOf, blockRangeLabel, CATEGORY_WORD, minutesOf, hhmm,
   autoSyncDue, recordSignature, AUTO_SYNC_TICK_MS,
   scheduleSlotOf, mutedAutoSlot, nextAutoAction,
+  approxSecFromBytes, openPartGroups, matchedRecordForGroup,
+  speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
+  sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue } from "./lifecycle.js";
 import {
@@ -45,6 +48,8 @@ const S = {
   res: { on: false, type: "work", startedAt: 0, title: "" },  // 이어서 녹음(세션 연결) 중
   recSheet: null,                              // 열려 있는 녹음 시트
   recStop: null,                               // 그 시트의 정지·저장 핸들러
+  spkNames: {},                                // 화자 이름 표 { 기록 base: { 라벨: 이름 } } (v1.8)
+  lastSave: { durable: false, base: "" },      // 마지막 저장의 '기기 보관' 여부 — parts 정리 판단용
 };
 
 /* ── 예약 녹음(요일·시간) ─────────────────────────────── */
@@ -623,16 +628,35 @@ function beginLocalSession({ title, type }) {
   S.segSession = { id: "s" + Date.now().toString(36), startedAt: Date.now(), title, type };
   store.sessionSet({ ...S.segSession }).catch(() => {});
 }
-function endLocalSession() {
-  const id = S.segSession?.id;
+/* 세션 종료 — parts(복구용 임시 적립)를 비운다.
+   saved=false 는 "오디오를 어디에도 못 넣었다"는 뜻이다(그때만 parts 를 남긴다).
+   v1.8: 저장을 마친 세션은 savedSessions 에 남겨, 다음 실행의 복구 배너가
+   같은 녹음을 다시 '미저장'으로 권하지 않게 한다.
+   세션 메모리는 항상 비우고, parts·마커는 saved 일 때만 건드린다. */
+function endLocalSession({ saved = true } = {}) {
+  const meta = S.segSession;
+  const id = meta?.id;
   S.segSession = null;
-  if (id) store.partClearGroup(id).catch(() => {});
+  if (!id) { store.sessionDel().catch(() => {}); return; }
+  if (!saved) return;                 // 못 넣었으면 parts·세션 메타를 그대로 둔다 → 다음 실행 배너
+  store.markSessionSaved(id, { startedAt: meta.startedAt, title: meta.title, type: meta.type }).catch(() => {});
+  store.partClearGroup(id).catch(() => {});
   store.sessionDel().catch(() => {});
 }
+/* 저장이 '기기 보관(pending)'까지 갔는지에 따라 임시 적립을 정리한다.
+   업로드가 실패해도 오디오는 큐에 있으므로 복구 배너를 또 띄우지 않는다. */
+function settleLocalSession() {
+  if (S.lastSave?.durable) { endLocalSession(); return true; }
+  return false;
+}
 function wireRecorder() {
-  S.recorder.onPart = (chunk, index) => {
+  S.recorder.onPart = (chunk, index, tag) => {
     if (!S.segSession) return;
-    store.partPut(`${S.segSession.id}:${String(index).padStart(5, "0")}`, chunk).catch(() => {});
+    /* v1.8: 30분마다 MediaRecorder 를 새로 만들면 청크 번호가 1부터 다시 시작해
+       같은 세션 안에서 part id 가 충돌했다(뒤 청크가 앞 청크를 덮어씀).
+       녹음기 회전 태그(tag)를 넣어 세션 하나의 모든 청크가 살아남게 한다. */
+    const rec = String(tag || 1).padStart(2, "0");
+    store.partPut(`${S.segSession.id}:${rec}:${String(index).padStart(5, "0")}`, chunk).catch(() => {});
   };
   S.recorder.onSignalAlert = ({ ms, track }) => {
     if (S.recorder.state !== "recording") return;
@@ -695,7 +719,7 @@ async function segRotate() {
   try {
     await saveRecordingFast({
       blob: out.blob, duration: out.duration, mime: out.mime, title,
-      type: S.seg.type, speechSec: out.speechSec, speechFromSec: out.speechFromSec,
+      type: S.seg.type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, recTag: out.tag || null,
       started_at: new Date(startAt).toISOString(),
       segment: { index, start: new Date(startAt).toISOString(), end: new Date(endAt).toISOString(), label },
     });
@@ -712,7 +736,7 @@ async function saveRecordedOut(out, { title, type, startedAt, segment } = {}) {
   const finalTitle = verdict.silent ? `${title} · 무음` : title;
   await saveRecordingFast({
     blob: out.blob, duration: out.duration, mime: out.mime, title: finalTitle,
-    type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, started_at: startedAt, segment,
+    type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, started_at: startedAt, segment, recTag: out.tag || null,
   });
   if (verdict.silent) {
     toast(verdict.reason === "no_signal"
@@ -754,7 +778,10 @@ async function stopFaceRecording(save = true) {
     haptic([10, 40, 10]);
     toast("녹음을 저장했습니다");
   } catch (e) {
-    // 기기(IndexedDB)에는 이미 남아 있다 — 다음 실행에서 복구할 수 있다
+    /* 오디오는 이미 기기 업로드 큐에 들어가 있다(durable). 그러면 복구용 임시 적립(parts)은
+       사본이므로 비운다 — 남기면 같은 녹음이 '미저장'으로 계속 배너에 뜨고,
+       복구를 누를 때 사본이 하나 더 올라간다(v1.8). */
+    settleLocalSession();
     toast("기기에 보관했습니다 · 연결되면 올라갑니다");
   }
 }
@@ -817,7 +844,7 @@ async function stopResumedRecording({ reason = "end" } = {}) {
   S.res.on = false;
   S.resume.armed = false;
   renderResBar();
-  if (!out || !out.blob?.size) { endLocalSession(); return; }
+  if (!out || !out.blob?.size) { endLocalSession({ saved: false }); return; }   // 빈 결과 = parts 가 유일한 사본
   const endAt = Date.now();
   const label = segmentRangeLabel(segStart, endAt);
   try {
@@ -831,6 +858,7 @@ async function stopResumedRecording({ reason = "end" } = {}) {
     haptic([10, 40, 10]);
     toast(reason === "end" ? "이어서 담은 녹음을 저장했습니다" : "녹음을 저장했습니다");
   } catch {
+    settleLocalSession();
     toast("기기에 보관했습니다 · 연결되면 올라갑니다");
   }
 }
@@ -1417,6 +1445,8 @@ async function enterDemo() {
 
 async function enterLive() {
   S.mode = "live";
+  /* 기기에 저장해 둔 화자 이름 표를 먼저 읽는다 — 기록을 그릴 때부터 이름이 보이게 */
+  S.spkNames = await store.speakerNamesAll().catch(() => ({})) || {};
   showChrome();
   drive.about().then((u) => {
     if (u.emailAddress) { drive.email = u.emailAddress; localStorage.setItem("hemory.email", u.emailAddress); }
@@ -1546,11 +1576,15 @@ async function syncNow({ manual = false, auto = false } = {}) {
     refreshQueue();
     S.syncState = "idle";
     syncSpin(false);
+    /* 동기화로 기록 목록이 갱신됐으니, 기기에 남은 parts 가 그 기록과 같은 오디오인지 다시 본다.
+       (시작할 때는 캐시만 있어 지문을 못 맞춘 오래된 그룹이 여기서 정리된다) */
+    checkLocalRecovery().catch(() => {});
     // 자동 반영으로 "전사 대기"가 실제 기록이 되면 조용하지 않게 한 번만 알린다
     if (auto && changed) {
       const filled = S.records.filter((r) => r.fileId && r.status !== "pending" && beforePending.has(r.base));
       if (filled.length) toast(`전사 완료 · ${filled[0].title}`, 2600);
     }
+    flushSpeakerNames().catch(() => {});
     if (manual) toast(`동기화 완료 · 기록 ${S.records.length}건`);
   } catch (e) {
     S.syncState = "idle";
@@ -1570,6 +1604,48 @@ async function syncNow({ manual = false, auto = false } = {}) {
 
 function stripExt(name = "") { return name.replace(/\.[a-z0-9]+$/i, ""); }
 
+/* 화자 이름 표 — Drive JSON 의 speaker_names 를 기준으로 하고,
+   기기에 저장한 값(local)은 '더 최신'일 때만 쓴다. 무조건 로컬을 우선하면 다른 기기에서
+   고친 이름이 영원히 가려진다(Claude 검토 반영). */
+function recordSpeakerNames(data, base) {
+  const remote = data && typeof data.speaker_names === "object" && data.speaker_names ? data.speaker_names : null;
+  const remoteAt = String((data && data.speaker_names_updated_at) || "");
+  const raw = base ? S.spkNames?.[base] : null;
+  const local = raw && typeof raw === "object" ? (raw.names || raw) : null;   // 구형(평면) 호환
+  const localAt = raw && raw.names ? String(raw.updated_at || "") : "";
+  if (local && (!remote || localAt >= remoteAt)) return { ...local };
+  /* Drive 가 우리가 쓴 이름을 이미 갖고 있으면 기기 오버라이드는 할 일이 끝났다.
+     (PATCH 직후 바로 지우면 동기화 경합에서 이름이 되돌아가 보였다 — 클로드 검토) */
+  if (local && remoteAt && remoteAt >= localAt) {
+    delete S.spkNames[base];
+    store.speakerNamesSet(S.spkNames).catch(() => {});
+  }
+  return { ...(remote || {}) };
+}
+
+/* 요약·액션 문장 속 "화자 1" 을 붙인 이름으로 바꿔 보여 준다("화자 10" 은 건드리지 않음) */
+function spkText(rec, text) {
+  const names = rec?.speakerNames || {};
+  const has = names && Object.keys(names).length;
+  return has ? replaceSpeakerRefs(text, names) : text;
+}
+
+/* 레코드에 이름 표를 적용해 화면용 값(표시 이름·화자 목록)을 다시 만든다. */
+function applyNamesToRecord(rec, names) {
+  const mapped = applySpeakerNames(rec.segments || [], names || {});
+  rec.segments = mapped.segments;
+  const list = [];
+  for (const sp of rec.speakerLabels || []) {
+    const n = speakerNameOf(sp.label, names) || String(sp.label || "").trim();
+    if (n && !list.includes(n)) list.push(n);
+  }
+  for (const n of mapped.speakers) if (!list.includes(n)) list.push(n);
+  rec.speakers = list;
+  rec.speakerNames = { ...(names || {}) };
+  rec.speakerLabels = speakerRows(mapped.segments, (rec.speakerLabels || []).map((r) => r.label), names || {});
+  return rec;
+}
+
 function normalizeRecord(data, fileMeta, audioMeta) {
   const started = data.started_at || data.created_at || guessTime(fileMeta.base) || fileMeta.createdTime;
   const segs = (data.segments || []).map((s, i) => ({
@@ -1588,7 +1664,10 @@ function normalizeRecord(data, fileMeta, audioMeta) {
   const dur = data.duration_sec || (segs.length ? Math.max(...segs.map((s) => s.end || s.start)) : 0);
   const m = (fileMeta.name || "").match(/^(\d{8})-(\d{4})_([a-z]+)_/i);
 
-  return {
+  const names = recordSpeakerNames(data, fileMeta.base);
+  const labels = speakerRows(segs, data.speakers || [], names);
+
+  const rec = {
     id: data.id || fileMeta.base,
     base: fileMeta.base,
     title: data.title || defaultTitle(started, summary.one_line) || "제목 없는 기록",
@@ -1597,8 +1676,10 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     duration_sec: dur,
     status: data.status || (segs.length ? "done" : "pending"),
     summary,
-    speakers: data.speakers || [],
+    speakers: [],
     segments: segs,
+    speakerLabels: labels,
+    speakerNames: names,
     source: data.source || "mac",
     language: data.language || "ko",
     fileId: fileMeta.id,
@@ -1610,6 +1691,7 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     folderName: fileMeta.folderName,
     engine: data.engine || null,
   };
+  return applyNamesToRecord(rec, names);
 }
 
 function pendingRecord(fileMeta, base) {
@@ -1621,7 +1703,7 @@ function pendingRecord(fileMeta, base) {
     title: m ? `${(TYPES[m[3]] || TYPES.etc).label} 녹음` : "전사 대기 중인 녹음",
     type: m && TYPES[m[3]] ? m[3] : "etc",
     started_at: started,
-    duration_sec: 0,
+    duration_sec: fileMeta.size ? Math.round(Number(fileMeta.size) / 8000) : 0,   // 전사 전에도 블록 높이가 맞게
     status: "pending",
     summary: {},
     speakers: [],
@@ -2047,13 +2129,16 @@ function speakerIndex() {
     if (!p) { p = { name, records: new Set(), segs: 0, last: 0, lines: [] }; map.set(name, p); }
     return p;
   };
+  /* v1.8: "화자 1" 같은 라벨은 사람이 아니다. 이름을 붙인 화자만 인물로 모은다.
+     (그러지 않으면 모든 녹음의 '화자 1' 이 한 사람으로 섮여 인물 탭이 망가진다) */
+  const generic = (n) => /^화자\s*\d*$/.test(String(n || "").trim()) || /^speaker\s*\d+$/i.test(String(n || "").trim());
   for (const r of S.records) {
     const sp = r.speakers || [];
     const ts = new Date(r.started_at).getTime() || 0;
     const seen = new Set();
     for (const s of r.segments || []) {
       const name = s.speaker || (sp.length === 1 ? sp[0] : "");
-      if (!name) continue;
+      if (!name || generic(name)) continue;
       const p = touch(name);
       p.records.add(r.id);
       p.segs += 1;
@@ -2062,7 +2147,7 @@ function speakerIndex() {
       seen.add(name);
     }
     for (const name of sp) {
-      if (seen.has(name)) continue;
+      if (seen.has(name) || generic(name)) continue;
       const p = touch(name);
       p.records.add(r.id);
       p.last = Math.max(p.last, ts);
@@ -2225,14 +2310,31 @@ function openDetail(rec, opts = {}) {
       ${hasGemini() ? `<button class="btn btn-line btn-block" id="btn-quick-transcribe" style="margin-top:14px">지금 이 기기에서 전사하기</button>` : ""}`);
   }
 
-  if (sum.one_line) bodyHTML += sec("요약", `<p class="oneline">${esc(sum.one_line)}</p>`);
-  if (sum.agenda?.length) bodyHTML += sec("안건", bullets(sum.agenda));
-  if (sum.decisions?.length) bodyHTML += sec("결정", bullets(sum.decisions));
+  if (sum.one_line) bodyHTML += sec("요약", `<p class="oneline">${esc(spkText(rec, sum.one_line))}</p>`);
+  if (sum.agenda?.length) bodyHTML += sec("안건", bullets(sum.agenda.map((x) => spkText(rec, x))));
+  if (sum.decisions?.length) bodyHTML += sec("결정", bullets(sum.decisions.map((x) => spkText(rec, x))));
   if (sum.actions?.length) {
-    bodyHTML += sec("액션 아이템", `<ul class="bullets actions">${sum.actions.map((a) => `<li>${a.owner ? `<span class="own">${esc(a.owner)}</span>` : ""}<span>${esc(a.task || "")}${a.due ? ` <span style="color:var(--muted)">· ${esc(a.due)}</span>` : ""}</span></li>`).join("")}</ul>`);
+    bodyHTML += sec("액션 아이템", `<ul class="bullets actions">${sum.actions.map((a) => `<li>${a.owner ? `<span class="own">${esc(spkText(rec, a.owner))}</span>` : ""}<span>${esc(spkText(rec, a.task || ""))}${a.due ? ` <span style="color:var(--muted)">· ${esc(a.due)}</span>` : ""}</span></li>`).join("")}</ul>`);
   }
-  if (sum.bullets?.length) bodyHTML += sec(sum.agenda?.length || sum.decisions?.length ? "그 밖의 내용" : "핵심", bullets(sum.bullets));
+  if (sum.bullets?.length) bodyHTML += sec(sum.agenda?.length || sum.decisions?.length ? "그 밖의 내용" : "핵심", bullets(sum.bullets.map((x) => spkText(rec, x))));
   if (sum.keywords?.length) bodyHTML += sec("키워드", `<div class="chips" style="padding:0;flex-wrap:wrap">${sum.keywords.map((k) => `<button class="chip" data-kw="${esc(k)}">${esc(k)}</button>`).join("")}</div>`);
+
+  /* ── 화자 — 이름 붙이기/바꾸기 (v1.8) ── */
+  if (rec.status !== "pending" && (rec.segments?.length || rec.speakerLabels?.length)) {
+    const rows = (rec.speakerLabels?.length ? rec.speakerLabels : speakerRows(rec.segments || [], [], rec.speakerNames || {}));
+    if (rows.length) {
+      bodyHTML += sec("화자", `<div class="spk-list">${rows.map((r) => {
+        const label = r.label || "";
+        const shown = r.name || (label || "화자 미확인");
+        return `<button class="spk-row" data-label="${esc(label)}">
+          <span class="spk-av">${esc(r.name ? initialOf(r.name) : "?")}</span>
+          <span class="spk-main"><b>${esc(shown)}</b><span>${r.count ? `문장 ${r.count}개` : "이 기록의 화자"}${r.name && label ? ` · ${esc(label)}` : label ? "" : " · 이름 없음"}</span></span>
+          <span class="spk-edit">${r.name ? "바꾸기" : "이름 붙이기"}</span>
+        </button>`;
+      }).join("")}</div>
+      <p class="note" style="margin-top:8px">이름을 붙이면 타임라인 카드 · 전사 · 인물 탭에 함께 반영되고, 드라이브 JSON에도 남습니다.</p>`);
+    }
+  }
 
   if (rec.segments?.length) {
     const lastStart = Number(rec.segments[rec.segments.length - 1]?.start) || 0;
@@ -2289,6 +2391,9 @@ function openDetail(rec, opts = {}) {
 
   $("#btn-del-one", sheet)?.addEventListener("click", () => confirmDeleteRecords([rec]));
 
+  /* 화자 이름 편집 — 라벨(또는 '화자 미확인') 하나를 골라 이름을 붙인다 */
+  $$(".spk-row", sheet).forEach((b) => b.addEventListener("click", () => openSpeakerNameSheet(rec, b.dataset.label || "")));
+
   if (rec.status === "pending" && $("#btn-quick-transcribe")) {
     $("#btn-quick-transcribe").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -2307,6 +2412,105 @@ function openDetail(rec, opts = {}) {
   }
 
   setupPlayer(rec, opts);
+}
+
+/* ── 화자 이름 지정 (v1.8) ─────────────────────────────────
+   전사 JSON 의 라벨(화자 1·화자 2·빈 값)은 그대로 두고, 라벨→이름 표만 따로 저장한다.
+   그래야 이름을 다시 바꿀 수 있고, 다른 기기·드라이브 JSON 에서도 같은 이름이 보인다. */
+function openSpeakerNameSheet(rec, label) {
+  const key = label || UNKNOWN_SPEAKER;
+  const cur = (rec.speakerNames || {})[key] || "";
+  const people = [...new Set(speakerIndex().map((p) => p.name))].filter((n) => n && n !== cur).slice(0, 12);
+  const count = (rec.speakerLabels || []).find((r) => (r.label || "") === label)?.count || 0;
+  const sheet = openSheet({
+    title: "화자 이름",
+    sub: `<span>${esc(label || "화자 미확인")}${count ? ` · 문장 ${count}개` : ""}</span><span style="margin-left:auto">${label ? "이 라벨에 붙일 이름" : "이 녹음 전체를 한 사람으로"}</span>`,
+    body: `<div class="field"><label>이름</label>
+        <input id="spk-input" type="text" value="${esc(cur)}" placeholder="예: 김윤찬" autocomplete="off" autocapitalize="off">
+      </div>
+      ${people.length ? `<p class="note" style="margin:2px 0 6px">이미 붙인 이름</p><div class="chips" id="spk-people" style="padding:0;flex-wrap:wrap">${people.map((n) => `<button class="chip" data-n="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
+      <button class="btn btn-primary btn-block" id="spk-save" style="margin-top:14px">저장</button>
+      ${cur ? `<button class="btn btn-ghost btn-block" id="spk-clear" style="margin-top:8px">이름 지우기</button>` : ""}`,
+  });
+  $$("#spk-people .chip", sheet).forEach((b) => b.addEventListener("click", () => {
+    const input = $("#spk-input", sheet);
+    if (input) { input.value = b.dataset.n; input.focus(); }
+  }));
+  const apply = async (name) => {
+    const btn = $("#spk-save", sheet);
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
+    try {
+      await renameSpeaker(rec, key, name);
+      closeSheet();
+      openDetail(rec);
+    } catch (e) {
+      toast(e.message || "이름을 저장하지 못했습니다");
+      if (btn) { btn.disabled = false; btn.textContent = "저장"; }
+    }
+  };
+  $("#spk-save", sheet).addEventListener("click", () => apply(($("#spk-input", sheet)?.value || "").trim()));
+  $("#spk-clear", sheet)?.addEventListener("click", () => apply(""));
+  setTimeout(() => $("#spk-input", sheet)?.focus(), 120);
+}
+
+/* 아직 드라이브 JSON 에 반영되지 않은 화자 이름을 다시 보낸다(오프라인·실패 대비) */
+async function flushSpeakerNames() {
+  if (S.mode !== "live") return;
+  const bases = Object.keys(S.spkNames || {});
+  if (!bases.length) return;
+  for (const base of bases.slice(0, 5)) {
+    const loc = S.spkNames[base];
+    const rec = S.records.find((r) => (r.base || r.id) === base);
+    if (!loc?.names || !rec?.fileId) continue;
+    if (rec.speakerNames && JSON.stringify(rec.speakerNames) === JSON.stringify(loc.names)) continue;
+    try {
+      await pushSpeakerNames(rec, loc.names, loc.updated_at || new Date().toISOString());
+    } catch { /* 다음 동기화에 다시 */ }
+  }
+}
+
+async function pushSpeakerNames(rec, names, updatedAt) {
+  const text = await drive.getText(rec.fileId);
+  const data = JSON.parse(text);
+  data.speaker_names = names;
+  data.speaker_names_updated_at = updatedAt;
+  data.speakers_named = applySpeakerNames(rec.segments || [], names).speakers;
+  const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
+  if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
+  return res;
+}
+
+/* 이름을 붙이고 화면·기기·드라이브 JSON 에 함께 남긴다 */
+async function renameSpeaker(rec, label, name) {
+  const base = rec.base || rec.id;
+  const next = setSpeakerName(rec.speakerNames || {}, label, name);
+  const updatedAt = new Date().toISOString();
+  applyNamesToRecord(rec, next);
+  reindex();
+  S.spkNames[base] = { names: next, updated_at: updatedAt };   // 기기 보관(오프라인·경합 대비)
+  await store.putRecords([rec]).catch(() => {});
+  await store.speakerNamesSet(S.spkNames).catch(() => {});
+  renderTimeline();
+  if (S.tab === "people") renderPeople();
+  if (S.tab === "search") renderSearch();
+  if (!rec.fileId || S.mode !== "live") return true;
+  try {
+    const text = await drive.getText(rec.fileId);
+    const data = JSON.parse(text);
+    data.speaker_names = next;
+    data.speaker_names_updated_at = updatedAt;
+    data.speakers_named = rec.speakers;         // 사람이 읽기 좋게(라벨 speakers 는 그대로 둔다)
+    const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
+    if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
+    /* 기기 오버라이드는 남겨 둔다 — 다음 동기화가 Drive 에서 같은 값을 읽어 오면 그때 정리된다.
+       off-line 이었거나 경합으로 PATCH 가 늦으면 flushSpeakerNames() 가 다시 보낸다. */
+    await store.putRecords([rec]).catch(() => {});
+    toast("화자 이름을 저장했습니다", 2200);
+    return true;
+  } catch (e) {
+    toast("기기에는 저장했습니다 · 연결되면 드라이브에도 반영합니다", 3600);
+    return false;
+  }
 }
 
 async function fetchAudioBlob(fileId) {
@@ -3087,7 +3291,7 @@ async function quickSaveFromSheet() {
   const segStart = S.seg.startAt || Date.now();
   const out = await S.recorder.stop();
   stopSegTimer();
-  if (!out || !out.blob?.size) { endLocalSession(); return; }
+  if (!out || !out.blob?.size) { endLocalSession({ saved: false }); return; }   // 빈 결과 = parts 가 유일한 사본
   const endAt = Date.now();
   const label = segmentRangeLabel(segStart, endAt);
   try {
@@ -3100,6 +3304,7 @@ async function quickSaveFromSheet() {
     endLocalSession();
     toast("녹음을 저장했습니다");
   } catch {
+    settleLocalSession();
     toast("기기에 보관했습니다 · 연결되면 올라갑니다");
   }
 }
@@ -3138,6 +3343,7 @@ function showSaveForm(sheet, out, area, done) {
       console.error(err);
       btn.disabled = false;
       btn.textContent = "다시 저장";
+      if (S.lastSave?.durable) endLocalSession();   // 큐에 들어갔으니 임시 적립은 사본(v1.8)
       toast("저장 실패: " + (err.message || "오류"));
     }
   });
@@ -3154,7 +3360,9 @@ function recInfo(out) {
 
 async function saveRecording({ blob, duration, mime, name, title, type, speechSec, speechFromSec }) {
   const ext = extFor(mime || blob.type, name || "");
-  const base = `${stamp()}_${type}_${uid(6)}`;
+  /* v1.8: 파일 이름 스탬프는 녹음 시작 시각 — 복구·수동 저장 모두 타임라인에 제자리로 들어간다. */
+  const startDate = new Date(Date.now() - (duration || 0) * 1000);
+  const base = recordingBase({ startedAt: startDate.toISOString(), type, tag: uid(6) });
   const fileName = `${base}.${ext}`;
   const meta = {
     schema: "hemory.transcript.v1",
@@ -3210,8 +3418,10 @@ async function saveRecording({ blob, duration, mime, name, title, type, speechSe
   const parent = meta.status === "done" ? await drive.monthFolder() : await drive.inbox();
 
   // 0) 기기에 먼저 안전 저장 (업로드가 중간에 끊겨도 살아남게)
+  S.lastSave = { durable: false, base };
   try {
     await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime: mimeFor(ext), at: Date.now(), title, type, duration, speechSec, meta });
+    S.lastSave = { durable: true, base };
   } catch (e) { console.warn("local first save failed", e); }
 
   let audioFile;
@@ -3235,10 +3445,12 @@ async function saveRecording({ blob, duration, mime, name, title, type, speechSe
 
 async function uploadWithRetry(blob, fileName, parent, mime) {
   try {
+    /* 이름만으로 중복 확인 — 파이프라인이 _inbox 에서 월 폴더로 옮긴 사본도 잡는다. */
+    const dup = await drive.findByName(fileName).catch(() => null);
+    if (dup && (!dup.size || Number(dup.size) === blob.size)) return dup;
     return await drive.upload(blob, fileName, parent, { mimeType: mime });
   } catch (e) {
-    // 오프라인: 기기에 보관했다가 다음 연결 때 재시도 (pendingPut 은 호출 측에서 이미 했다)
-    await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime, at: Date.now(), title: fileName });
+    /* 여기서 pendingPut 으로 덮어쓰지 않는다 — 호출부가 넣어 둔 meta(전사·제목·길이)가 사라진다. */
     throw new Error("네트워크 문제로 기기에 보관했습니다. 연결되면 다시 올라갑니다.");
   }
 }
@@ -3386,12 +3598,11 @@ async function stopAutoRecording({ reason = "end" } = {}) {
     try { S.recorder.cancel(); } catch {}     // 그래도 사용자에게는 확실히 꺼진 상태로
   } finally {
     S.auto.on = false;
-    S.auto.stopping = false;
     renderAutoBar();
   }
   const segIndex = S.seg.index;
   const segStart = S.seg.startAt || S.auto.startedAt;
-  if (!out || !out.blob?.size) { endLocalSession(); return; }
+  if (!out || !out.blob?.size) { endLocalSession({ saved: false }); S.auto.stopping = false; return; }
   const endAt = Date.now();
   const label = segmentRangeLabel(segStart, endAt);
   const title = segIndex === 0
@@ -3406,7 +3617,12 @@ async function stopAutoRecording({ reason = "end" } = {}) {
     endLocalSession();
     toast(reason === "end" ? "예약 시간이 끝나 자동 저장했습니다" : "예약 녹음을 저장했습니다 · 이 시간대에는 다시 켜지 않습니다", 3600);
   } catch (e) {
+    settleLocalSession();
     toast("기기에 보관했습니다 · 연결되면 올라갑니다");
+  } finally {
+    /* v1.8: stopping 은 저장·임시버퍼 정리가 끝난 뒤에 풀어야 한다. 저장이 끝나기 전에
+       풀면 그 사이의 복귀·틱이 같은 세션을 다시 건드릴 수 있다. */
+    S.auto.stopping = false;
   }
 }
 
@@ -3444,7 +3660,7 @@ let _rescueBusy = false;
 async function rescueRecording(reason = "hidden") {
   const R = S.recorder;
   if (R.state !== "recording" && R.state !== "paused") return;
-  if (_rescueBusy) return;
+  if (_rescueBusy || S.auto.stopping) return;   // 예약 종료 저장과 겹치지 않게(v1.8)
   _rescueBusy = true;
   try {
     const wasAuto = S.auto.on;
@@ -3473,7 +3689,7 @@ async function rescueRecording(reason = "hidden") {
     flip.markStopped();
     renderAutoBar();
     if (S.sheet?._rec) closeSheet();
-    if (!out || !out.blob?.size) { endLocalSession(); return; }
+    if (!out || !out.blob?.size) { endLocalSession({ saved: false }); return; }   // 빈 결과 = parts 가 유일한 사본
     const endAt = Date.now();
     const label = segmentRangeLabel(segStart, endAt);
     const title = wasAuto
@@ -3481,36 +3697,88 @@ async function rescueRecording(reason = "hidden") {
       : `자동 저장 ${fmtTime(new Date(segStart).toISOString())}`;
     await saveRecordingFast({
       blob: out.blob, duration: out.duration, mime: out.mime, title,
-      type: wasAuto ? S.auto.type : "work", speechSec: out.speechSec,
+      type: wasAuto ? S.auto.type : kindType, speechSec: out.speechSec, recTag: out.tag || null,
       started_at: new Date(segStart).toISOString(),
       segment: { index: segIndex, start: new Date(segStart).toISOString(), end: new Date(endAt).toISOString(), label },
     });
     endLocalSession();
   } catch (e) {
     console.warn("rescue save failed", reason, e);
+    settleLocalSession();          // 큐에 들어갔으면 임시 적립은 사본이다(v1.8)
   } finally {
     _rescueBusy = false;
   }
 }
 
+/* 업로드는 앱 안에서 한 번에 하나 — PWA 창과 탭, 큐 재전송과 직접 업로드가 겹치면
+   같은 파일이 2초 간격으로 두 번 올라간다(11/29 실제 사례).
+   v1.8 수정: 잠금 콜백 안에서 난 오류를 잠금 실패로 오해해 **한 번 더 실행**하면
+   바로 그 중복 업로드가 된다. 시작 여부를 기억해 다시 돌리지 않는다. */
+let _uploadChain = Promise.resolve();
+function withUploadLock(fn) {
+  const locks = navigator.locks;
+  if (locks?.request) {
+    let started = false;
+    const wrapped = locks.request("hemory-upload", async (lock) => { started = true; return await fn(lock); });
+    return wrapped.catch((e) => {
+      if (started) throw e;                 // fn 안의 오류 — 재실행 금지
+      /* 잠금 자체를 못 쓰는 환경만 아래 폴백으로 */
+      const p = _uploadChain.then(() => fn(), () => fn());
+      _uploadChain = p.catch(() => {});
+      return p;
+    });
+  }
+  const p = _uploadChain.then(() => fn(), () => fn());
+  _uploadChain = p.catch(() => {});
+  return p;
+}
+
 /* 기기 큐에 먼저 넣고, 이어서 드라이브 업로드를 시도한다(성공하면 큐에서 제거) */
-async function saveRecordingFast({ blob, duration, mime, title, type = "work", speechSec, started_at = null, segment = null, source = "web" }) {
+async function saveRecordingFast({ blob, duration, mime, title, type = "work", speechSec, started_at = null, segment = null, source = "web", nameTag = null, sid = null, recTag = null }) {
   if (S.mode !== "live") throw new Error("데모에서는 저장되지 않습니다");
   const ext = extFor(mime || blob.type, "");
-  const base = `${stamp()}_${type}_${uid(6)}`;
+  /* v1.8 — 파일 이름의 스탬프는 '녹음 시작 시각'이다.
+     파일 이름이 유일한 시작 시각 근거라서(파이프라인 parse_stamp, 앱의 pendingRecord),
+     저장 시점(복구를 누른 오늘)으로 만들면 11/26 녹음이 오늘로 들어가 버렸다.
+     세션 id 가 있으면 그 태그로 이름을 결정적으로 만들어, 같은 녹음을 다시 저장해도
+     이름이 같아 진다(중복 사본 방지). */
+  const startMs = started_at ? Date.parse(started_at) : NaN;
+  const startDate = Number.isFinite(startMs) && startMs > 0 ? new Date(startMs) : new Date();
+  const startedIso = startDate.toISOString();
+  /* sid 를 인자로 받는다 — 복구(recoverPartGroup)가 녹음 중인 세션의 parts 를
+     실수로 지우지 않게. 기본값만 지금 세션을 쓴다. */
+  const sessionId = sid === null ? (S.segSession?.id || "") : sid;
+  const rtag = recTag == null ? (S.recorder?._recTag || 1) : recTag;
+  const tag = nameTag || (sessionId ? (recTagName(sessionId, rtag) || uid(6)) : uid(6));
+  const base = recordingBase({ startedAt: startedIso, type, tag });
   const fileName = `${base}.${ext}`;
   const mimeType = mimeFor(ext);
   let parent = null;
   try { parent = await drive.inbox(); } catch {}
-  // 1) 로컬 큐(IndexedDB)에 먼저 보관 — 화면이 가려져도 유실되지 않게
+  S.lastSave = { durable: false, base };
+  // 1) 로컬 큐(IndexedDB)에 먼저 보관 — 화면이 가려져도 유실되지 않게.
+  //    같은 트랜젝션에서 parts(임시 적립)도 지운다 — 이중으로 남기지 않기 위해서.
   try {
-    await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at, segment });
-  } catch (e) { console.warn("queue failed", e); }
+    await store.commitPending({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment }, sessionId, { keepTag: S.recorder.state === "recording" ? S.recorder._recTag : 0 });
+    S.lastSave = { durable: true, base };     // 이 시점부터 오디오는 기기에 안전하다
+  } catch (e) {
+    console.warn("queue failed", e);
+    try {
+      await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment });
+      S.lastSave = { durable: true, base };
+    } catch {}
+  }
   // 2) 드라이브 업로드 시도 — 실패해도 로컬 큐에 남으므로 배지를 갱신하고 다시 알린다
   if (parent) {
     try {
-      await drive.upload(blob, fileName, parent, { mimeType });
-      await store.pendingDel(fileName).catch(() => {});
+      await withUploadLock(async () => {
+        const still = await store.pendingGet(fileName).catch(() => null);
+        if (!still) return;                                      // 다른 경로가 이미 올렸다
+        const dup = await drive.findByName(fileName).catch(() => null);
+        /* 이름이 같아도 크기가 다르면 다른 파일이다 — 있으면 올리지 않고, 크기가 어긋나면 올린다. */
+        if (!dup || (dup.size && Number(dup.size) !== blob.size)) await drive.upload(blob, fileName, parent, { mimeType });
+        await store.pendingDel(fileName).catch(() => {});
+      });
     } catch (e) {
       refreshQueue({ force: true });
       throw e;
@@ -3569,16 +3837,36 @@ async function flushPending({ manual = false } = {}) {
   renderQueueDot();
   if (!items.length) { S.queue.fails = 0; if (manual) toast("대기 중인 업로드가 없습니다"); return { sent: 0 }; }
   S.queue.busy = true;
-  let sent = 0;
+  let sent = 0, failed = 0;
   try {
-    for (const it of items) {
-      try {
-        const parent = it.parent || await drive.inbox();
-        await drive.upload(it.blob, it.name, parent, { mimeType: it.mime });
-        await store.pendingDel(it.id);
-        sent++;
-      } catch { break; }
-    }
+    /* v1.8: 업로드는 앱 안에서 한 번에 하나만(Web Lock). 직접 업로드·큐 재전송·다른 탭이
+       겹치면 같은 파일이 두 번 올라간다. */
+    await withUploadLock(async () => {
+      for (const it of items) {
+        try {
+          const cur = await store.pendingGet(it.id).catch(() => null);
+          if (!cur) { sent++; continue; }                   // 다른 경로가 이미 올렸다
+          const parent = cur.parent || await drive.inbox();
+          /* 재시도 항목(또는 복구본)은 이미 올라갔는지 먼저 본다 — 이름 기준이라
+             파이프라인이 월 폴더로 옮긴 뒤에도 찾는다. */
+          /* 항상 이름으로 먼저 확인한다(항목당 조회 1회) — "응답을 못 받았지만 실제로는 올라간" 경우의
+             중복을 막는 유일한 방어선이다. 크기가 다르면 다른 파일이므로 올린다. */
+          const found = await drive.findByName(cur.name).catch(() => null);
+          const clean = found && (!found.size || Number(found.size) === cur.blob.size);
+          if (!clean) await drive.upload(cur.blob, cur.name, parent, { mimeType: cur.mime });
+          await store.pendingDel(cur.id);
+          sent++;
+        } catch {
+          /* 실패는 절대 자동 폐기하지 않는다 — 횟수만 올려 두고 **다음 항목으로 계속**.
+             (break 로 두면 400 같은 한 항목이 큐 전체를 막는다) */
+          try {
+            const cur = await store.pendingGet(it.id);
+            if (cur) await store.pendingPut({ ...cur, attempts: (cur.attempts || 0) + 1, lastError: String(Date.now()) });
+          } catch {}
+          failed++;
+        }
+      }
+    });
   } finally { S.queue.busy = false; }
   S.queue.lastTry = Date.now();
   S.queue.fails = sent ? 0 : (S.queue.fails || 0) + 1;
@@ -3611,57 +3899,230 @@ async function openQueueSheet() {
 
 /* ── 기기에 남은 녹음 복구 ──────────────────────────────
    녹음 중 청크를 IndexedDB 에 적립해 두었으므로, 앱이 강제 종료되거나
-   업로드가 실패해도 다음 실행에서 '복구'로 되살릴 수 있다. */
+   업로드가 실패해도 다음 실행에서 '복구'로 되살릴 수 있다.
+
+   v1.8 — 배너가 오래된 녹음을 계속 보여 주던 원인과 대응
+     ① 오디오가 이미 기기 큐(pending)에 들어갔는데도 parts 를 남겨 두어 '미저장'으로 계속 떴다
+        → 저장할 때마다 같은 트랜젝션에서 parts 를 지우고 저장 마커를 남긴다.
+     ② 예전 버전이 남긴 그룹은 이미 저장된 기록과 지문(스탬프≈시작+길이, 길이·type 일치)이
+        맞으면 조용히 정리한다 — 11/26 17분 녹음이 11/29까지 배너에 남던 것.
+     ③ 복구를 누를 때 중복을 확인하지 않아 사본을 또 올렸다 → 복구 전에 한 번 더 확인.
+     ④ 30분 회전 구간은 m4a 헤더(init)가 구간마다 따로라 통째로 붙이면 재생이 깨진다
+        → 회전 태그별로 따로 저장한다. */
+const RECOVERY_DUP_AGE_MS = 10 * 60 * 1000;   // 이보다 오래된 그룹만 지문으로 자동 정리
+
+function groupStartMs(g, meta) {
+  if (meta && meta.id === g.key && meta.startedAt) return meta.startedAt;
+  const fromKey = sessionStartMs(g.key);          // s<ts> 의 ts
+  if (fromKey) return fromKey;
+  return g.parts?.[0]?.at || g.at || Date.now();
+}
+/* 날짜를 화면에 찍기 전 검증 — 이상한 값 하나로 배너 전체가 사라지지 않게 */
+function safeIso(ms, fallback = Date.now()) {
+  const d = new Date(Number(ms) || 0);
+  return (Number.isFinite(d.getTime()) ? d : new Date(fallback)).toISOString();
+}
+function groupTitle(g, meta) {
+  return (meta && meta.id === g.key ? meta.title : "") || "녹음";
+}
+function groupType(g, meta) {
+  const t = meta && meta.id === g.key ? meta.type : "";
+  return TYPES[t] ? t : "work";
+}
+function groupPartsByRecorder(g) { return groupPartsByTag(g.parts || []); }
+
+/* 그룹 하나를 복구한다. 회전 구간이 여러 개면 각각 따로 저장한다(m4a 헤더 보존). */
+async function recoverPartGroup(g, meta) {
+  const sidTag = sessionTag(g.key);
+  const dup = matchedRecordForGroup({ ...g, type: groupType(g, meta) }, S.records, { sidTag });
+  if (dup) {
+    await store.partClearGroup(g.key).catch(() => {});
+    if (meta && meta.id === g.key) await store.sessionDel().catch(() => {});
+    return { duplicate: true, rec: dup, saved: [] };
+  }
+  const startMs = groupStartMs(g, meta);
+  const title = groupTitle(g, meta);
+  const type = groupType(g, meta);
+  const chunks = groupPartsByRecorder(g);
+  const saved = [];
+  let offsetSec = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const [tag, list] = chunks[i];
+    const mime0 = list[0]?.blob?.type || "audio/mp4";
+    const blob = new Blob(list.map((p) => p.blob), { type: mime0 });
+    if (!blob.size) continue;
+    const duration = await probeDuration(blob);
+    const atMs = startMs + offsetSec * 1000;
+    const many = chunks.length > 1;
+    const name = many ? `${title} (복구 ${i + 1}/${chunks.length})` : `${title} (복구)`;
+    try {
+      await saveRecordingFast({
+        blob, duration, mime: mime0, title: name, type,
+        started_at: new Date(atMs).toISOString(),
+        nameTag: recTagName(g.key, tag) || sidTag,
+        sid: "",
+        segment: many
+          ? { index: i, start: new Date(atMs).toISOString(), end: new Date(atMs + (duration || 0) * 1000).toISOString(), label: segmentRangeLabel(atMs, atMs + (duration || 0) * 1000) }
+          : null,
+      });
+      saved.push({ title: name, atMs });
+    } catch (e) {
+      if (!S.lastSave?.durable) throw e;      // 기기에도 못 넣었다 → parts 를 남긴다
+      saved.push({ title: name, atMs, queued: true });
+    }
+    offsetSec += Math.max(1, Math.round(duration || approxSecFromBytes(blob.size)));
+  }
+  await store.partClearGroup(g.key).catch(() => {});
+  if (meta && meta.id === g.key) await store.sessionDel().catch(() => {});
+  return { duplicate: false, saved };
+}
+
+async function discardPartGroup(g, meta) {
+  await store.partClearGroup(g.key).catch(() => {});
+  if (meta && meta.id === g.key) await store.sessionDel().catch(() => {});
+}
+
+let _recoveryBusy = false;
 async function checkLocalRecovery() {
   if (S.mode !== "live") return;
   const box = $("#recovery");
   if (!box) return;
-  let groups = [], meta = null;
+  if (_recoveryBusy) return;            // 동기화·복귀·복구가 겹쳐도 한 번만
+  _recoveryBusy = true;
+  try { await checkLocalRecoveryOnce(box); } finally { _recoveryBusy = false; }
+}
+async function checkLocalRecoveryOnce(box) {
+  let groups = [], meta = null, saved = {};
   try {
     groups = await store.partGroups();
     meta = await store.sessionGet();
+    saved = await store.savedSessionsGet();
   } catch { return; }
-  const cand = groups.find((g) => g.bytes >= 2000 && (!S.segSession || g.key !== S.segSession.id));
-  if (!cand) { box.hidden = true; box.innerHTML = ""; return; }
-  const latest = cand.parts[cand.parts.length - 1];
-  const startedAt = meta && meta.id === cand.key ? meta.startedAt : cand.at;
-  const title = (meta && meta.id === cand.key ? meta.title : "") || "녹음";
-  const dur = Math.round(cand.bytes / 8000); // 64kbps 기준 대략치
+  const curKey = S.segSession?.id || "";
+
+  /* ① 저장을 마친 세션의 parts 는 사본이다 — 조용히 정리.
+     단, 마커보다 **나중에** 들어온 청크가 있으면 그건 아직 저장 안 된 구간(회전 2번째 등)이므로
+     건드리지 않는다. (세션 단위 마커 하나로 뒤 구간을 지워 버리던 유실 경로 — 클로드 검토) */
+  const stale = groups.filter((g) => {
+    const mark = saved[g.key];
+    if (!mark || g.key === curKey) return false;
+    const newest = g.parts?.[g.parts.length - 1]?.at || 0;
+    return newest <= (Number(mark.at) || 0) + 5000;
+  });
+  for (const g of stale) {
+    await store.partClearGroup(g.key).catch(() => {});
+    await store.forgetSessionSaved(g.key).catch(() => {});
+  }
+  if (stale.length) groups = groups.filter((g) => !stale.includes(g));
+
+  /* ② 예전 버전이 남긴 그룹 — 이미 저장된 기록과 지문이 맞으면 정리(오래된 것만) */
+  const dupKeys = new Set();
+  for (const g of groups) {
+    if (g.key === curKey) continue;
+    const newestAt = g.parts?.[g.parts.length - 1]?.at || g.at || 0;
+    if (Date.now() - newestAt < RECOVERY_DUP_AGE_MS) continue;   // 방금 저장 중일 수 있다
+    const hit = matchedRecordForGroup({ ...g, type: groupType(g, meta) }, S.records, { sidTag: sessionTag(g.key) });
+    if (hit) {
+      await store.partClearGroup(g.key).catch(() => {});
+      if (meta && meta.id === g.key) await store.sessionDel().catch(() => {});
+      dupKeys.add(g.key);
+    }
+  }
+  if (dupKeys.size) {
+    toast(`이미 저장된 녹음 ${dupKeys.size}건의 임시 데이터를 정리했습니다`, 3200);
+    groups = groups.filter((g) => !dupKeys.has(g.key));
+  }
+
+  const cands = openPartGroups(groups, { currentKey: curKey, minBytes: 2000 });
+  if (!cands.length) { box.hidden = true; box.innerHTML = ""; delete box.dataset.sig; return; }
+
+  /* 배너는 내용이 바뀔 때만 다시 그린다 — 동기화(30초)·복귀마다 innerHTML 을 갈아끼우면
+     손가락이 닿는 순간 버튼 노드가 교체되어 '복구' 클릭이 사라진다(v1.6.2 예약 바와 같은 함정). */
+  const sig = cands.map((g) => g.key).join(",") + "|" + (meta?.id || "");
+  if (!box.hidden && box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  const shown = cands[0];
+  const latestAt = shown.parts?.[shown.parts.length - 1]?.at || shown.at;
+  const startedAt = groupStartMs(shown, meta);
+  const title = groupTitle(shown, meta);
+  const dur = approxSecFromBytes(shown.bytes);
+  const extra = cands.length - 1;
   box.hidden = false;
   box.innerHTML = `<div class="rec-card">
-      <div class="rc-main"><b>저장되지 않은 녹음이 있습니다</b><span>${esc(title)} · 약 ${fmtClock(dur)} · ${esc(fmtDay(startedAt))} ${esc(fmtTime(startedAt))}</span></div>
+      <div class="rc-main"><b>저장되지 않은 녹음이 있습니다</b><span>${esc(title)} · 약 ${fmtClock(dur)} · ${esc(fmtDay(safeIso(startedAt)))} ${esc(fmtTime(safeIso(startedAt)))}</span>
+        ${extra > 0 ? `<button class="rc-more" id="rec-more">외 ${extra}건 더 보기</button>` : ""}</div>
       <button class="db-btn" id="rec-ok">복구</button>
       <button class="db-btn" id="rec-no">버리기</button>
     </div>`;
+
+  const finish = () => { box.hidden = true; box.innerHTML = ""; delete box.dataset.sig; checkLocalRecovery().catch(() => {}); };
+
   $("#rec-ok", box).addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true; btn.textContent = "복구 중…";
     try {
-      const type = cand.parts[0]?.blob?.type || "audio/mp4";
-      const blob = new Blob(cand.parts.map((p) => p.blob), { type });
-      if (!blob.size) throw new Error("복구할 데이터가 없습니다");
-      const duration = await probeDuration(blob);
-      await saveRecordingFast({
-        blob, duration, mime: type,
-        title: `${title} (복구)`,
-        type: (meta && meta.id === cand.key && meta.type) || "work",
-        started_at: startedAt ? new Date(startedAt).toISOString() : null,
-      });
-      await store.partClearGroup(cand.key);
-      if (meta && meta.id === cand.key) await store.sessionDel();
-      box.hidden = true; box.innerHTML = "";
-      toast("기기에 있던 녹음을 저장했습니다");
-      checkLocalRecovery().catch(() => {});
+      const r = await recoverPartGroup(shown, meta);
+      if (r.duplicate) {
+        toast(`${fmtDay(r.rec.started_at)} 기록으로 이미 저장되어 있습니다`, 3600);
+      } else if (r.saved.length) {
+        const s0 = r.saved[0];
+        const queued = r.saved.some((x) => x.queued);
+        toast(queued
+          ? `${fmtDay(safeIso(s0.atMs))} ${fmtTime(safeIso(s0.atMs))} 기록으로 기기에 보관했습니다 · 연결되면 올라갑니다`
+          : `${fmtDay(safeIso(s0.atMs))} ${fmtTime(safeIso(s0.atMs))} 기록으로 저장했습니다`, 4200);
+      }
+      finish();
     } catch (err) {
       btn.disabled = false; btn.textContent = "복구";
       toast("복구하지 못했습니다: " + (err.message || err));
     }
   });
   $("#rec-no", box).addEventListener("click", async () => {
-    await store.partClearGroup(cand.key).catch(() => {});
-    if (meta && meta.id === cand.key) await store.sessionDel().catch(() => {});
-    box.hidden = true; box.innerHTML = "";
+    await discardPartGroup(shown, meta);
     toast("임시 저장을 지웠습니다");
+    finish();
+  });
+  $("#rec-more", box)?.addEventListener("click", () => openRecoverySheet(cands, meta));
+}
+
+/* 미저장 녹음 전체 목록 — 건별 복구·버리기 */
+function openRecoverySheet(cands, meta) {
+  const row = (g) => {
+    const start = groupStartMs(g, meta);
+    const isCur = meta && meta.id === g.key;
+    return `<div class="del-row rc-row" data-key="${esc(g.key)}">
+      <span class="dr-t">${esc(fmtDay(safeIso(start)))} ${esc(fmtTime(safeIso(start)))}</span>
+      <span class="dr-n">${esc(groupTitle(g, meta))} · 약 ${fmtClock(approxSecFromBytes(g.bytes))}${(g.parts || []).length > 1 ? ` · ${g.parts.length}청크` : ""}${isCur ? " · 진행 중" : ""}</span>
+      <span class="rc-act"><button class="db-btn" data-ok="${esc(g.key)}">복구</button><button class="db-btn" data-no="${esc(g.key)}">버리기</button></span>
+    </div>`;
+  };
+  const sheet = openSheet({
+    title: "미저장 녹음",
+    sub: `${cands.length}건 · 기기에만 남아 있는 녹음입니다`,
+    body: `<div class="del-list">${cands.map(row).join("")}</div>
+      <p class="note" style="margin-top:12px">복구하면 원래 녹음한 날짜·시각으로 타임라인에 들어갑니다. 이미 저장된 녹음이면 올리지 않고 정리합니다.</p>
+      <button class="btn btn-ghost btn-block" id="rec-all-no" style="margin-top:8px">모두 버리기</button>`,
+    tall: true,
+  });
+  const work = async (key, fn) => {
+    const g = cands.find((x) => x.key === key);
+    if (!g) return;
+    try { await fn(g); } catch (e) { toast(e.message || "처리하지 못했습니다"); }
+    closeSheet();
+    checkLocalRecovery().catch(() => {});
+  };
+  $$("[data-ok]", sheet).forEach((b) => b.addEventListener("click", () => work(b.dataset.ok, async (g) => {
+    const r = await recoverPartGroup(g, meta);
+    toast(r.duplicate ? "이미 저장된 녹음이라 정리했습니다" : "복구했습니다", 3200);
+  })));
+  $$("[data-no]", sheet).forEach((b) => b.addEventListener("click", () => work(b.dataset.no, async (g) => {
+    await discardPartGroup(g, meta);
+    toast("임시 저장을 지웠습니다");
+  })));
+  $("#rec-all-no", sheet).addEventListener("click", async () => {
+    for (const g of cands) await discardPartGroup(g, meta);
+    closeSheet();
+    toast("미저장 녹음을 모두 지웠습니다");
     checkLocalRecovery().catch(() => {});
   });
 }

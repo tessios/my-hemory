@@ -469,6 +469,38 @@ export const drive = {
     return res.text();
   },
 
+  /* 같은 이름 파일이 이미 있는지 (v1.8)
+     업로드가 늦게 성공했는데 응답을 못 받아 재전송하는 경우, 같은 이름으로 두 번
+     올라가는 일이 있었다(20261129-2025_work_mr5k9u.m4a 사본 2개). 올리기 전에
+     한 번 확인해 중복을 만들지 않는다. */
+  async findByName(name, parentId = null) {
+    if (!name) return null;
+    const esc = String(name).replace(/'/g, "\\'");
+    /* 폴더 조건을 빼는 쪽이 안전하다 — 업로드된 파일은 맥 파이프라인이 15초 안에 _inbox 에서
+       월 폴더로 옮기므로, _inbox 만 조회하면 옮겨진 사본을 놓친다. */
+    const q = parentId
+      ? `name = '${esc}' and '${parentId}' in parents and trashed = false`
+      : `name = '${esc}' and trashed = false`;
+    try {
+      const j = await this.req(`/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,mimeType,modifiedTime)&pageSize=5`);
+      return j.files?.[0] || null;
+    } catch { return null; }
+  },
+
+  /* 기존 파일의 내용을 바꾼다 — 화자 이름 표를 JSON 에 남길 때 쓴다.
+     (같은 fileId 유지 → 앱의 동기화·webViewLink 가 그대로 살아 있다) */
+  async updateText(fileId, text, { mimeType = "application/json" } = {}) {
+    const token = await this.ensureToken();
+    const res = await fetch(`${CONFIG.uploadApi}/files/${fileId}?uploadType=media&fields=id,name,modifiedTime`, {
+      method: "PATCH",
+      headers: { Authorization: "Bearer " + token, "Content-Type": mimeType },
+      body: text,
+    });
+    if (!res.ok) throw new Error("JSON 갱신 실패 (" + res.status + ")");
+    try { return await res.json(); } catch { return {}; }
+  },
+
+
   audioUrl(fileId) {
     return `${CONFIG.driveApi}/files/${fileId}?alt=media&access_token=${encodeURIComponent(this.token || "")}`;
   },

@@ -66,12 +66,13 @@ export const store = {
   /* 업로드 대기 (오프라인) */
   async pendingAll() { return (await tx("pending", "readonly", (s) => s.getAll())) || []; },
   async pendingCount() { return Number(await tx("pending", "readonly", (s) => s.count())) || 0; },
+  async pendingGet(id) { return (await tx("pending", "readonly", (s) => s.get(id))) || null; },
   async pendingPut(item) { await tx("pending", "readwrite", (s) => s.put(item)); },
   async pendingDel(id) { await tx("pending", "readwrite", (s) => s.delete(id)); },
   async pendingDelBase(base) {
     if (!base) return;
     const all = await this.pendingAll();
-    for (const it of all) if (String(it.id || "").startsWith(base)) await this.pendingDel(it.id);
+    for (const it of all) { const id = String(it.id || ""); if (id === base || id.startsWith(base + ".")) await this.pendingDel(it.id); }  // v1.8: 접두사 오삭제 방지
   },
 
   /* 녹음 중 청크 적립 — 한 덩어리씩 append 만 한다(전체 재기록 없음) */
@@ -117,4 +118,68 @@ export const store = {
   async sessionGet() { return await this.getKV("recsession", null); },
   async sessionSet(v) { await this.setKV("recsession", v); },
   async sessionDel() { await this.delKV("recsession"); },
+
+  /* 하나의 트랜젝션으로 "큐에 넣기 + 임시 적립(parts) 지우기 + 저장 마커" (v1.8)
+     따로 하면 그 사이 창에 앱이 종료됐을 때 같은 녹음이 큐와 parts 두 곳에 남는다. */
+  async commitPending(item, sid = "", { keepTag = 0 } = {}) {
+    if (!item?.id) throw new Error("commitPending: id 없음");
+    const d = await db();
+    return await new Promise((resolve, reject) => {
+      const t = d.transaction(["pending", "parts", "kv"], "readwrite");
+      try {
+        t.objectStore("pending").put(item);
+        if (sid) {
+          const key = String(sid);
+          const parts = t.objectStore("parts");
+          const req = parts.getAllKeys();
+          req.onsuccess = () => {
+            for (const k of req.result || []) {
+              const s = String(k);
+              if (!s.startsWith(key + ":")) continue;
+              /* keepTag: 지금 녹음 중인 회전 구간의 청크는 남긴다(그 구간은 아직 저장 전) */
+              const tag = s.split(":")[1] || "";
+              if (keepTag && tag === String(keepTag).padStart(2, "0")) continue;
+              parts.delete(k);
+            }
+          };
+          const kv = t.objectStore("kv");
+          kv.get("savedSessions").onsuccess = (e) => {
+            const all = (e.target.result && e.target.result.v) || {};
+            all[key] = { at: Date.now(), file: item.id };
+            const keys = Object.keys(all);
+            if (keys.length > 80) for (const k of keys.slice(0, keys.length - 80)) delete all[k];
+            kv.put({ k: "savedSessions", v: all });
+          };
+        }
+      } catch (e) { reject(e); return; }
+      t.oncomplete = () => resolve(true);
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  },
+
+  /* 저장을 마친 세션 표시 (v1.8)
+     업로드가 실패해도 오디오는 pending 큐에 들어가 있으므로, 그 순간 parts 는
+     '복구할 것'이 아니라 '이미 저장된 것의 사본'이 된다. 그 사실을 세션 id 로 남겨
+     다음 실행에서 복구 배너가 같은 녹음을 다시 권하지 않게 한다. */
+  async savedSessionsGet() { return (await this.getKV("savedSessions", {})) || {}; },
+  async markSessionSaved(key, info = {}) {
+    if (!key) return;
+    const all = await this.savedSessionsGet();
+    all[String(key)] = { at: Date.now(), ...info };
+    const keys = Object.keys(all);
+    if (keys.length > 80) for (const k of keys.slice(0, keys.length - 80)) delete all[k];
+    await this.setKV("savedSessions", all);
+  },
+  async forgetSessionSaved(key) {
+    const all = await this.savedSessionsGet();
+    if (!key || !all[String(key)]) return;
+    delete all[String(key)];
+    await this.setKV("savedSessions", all);
+  },
+
+  /* 화자 이름 표 (라벨 → 이름). Drive JSON 이 기준이지만, 오프라인·동기화 경합에서도
+     방금 붙인 이름이 사라지지 않도록 기기에도 같은 표를 둔다(기기 값이 우선). */
+  async speakerNamesAll() { return (await this.getKV("spknames", {})) || {}; },
+  async speakerNamesSet(all) { await this.setKV("spknames", all || {}); },
 };

@@ -326,6 +326,205 @@ export function mutedAutoSlot(mute = null, slotId = "", now = Date.now()) {
 /* 예약 녹음 재시도 간격(마이크가 막혔을 때) */
 export const AUTO_RETRY_MS = 60000;
 
+/* ── 기기에 남은 녹음(parts) 정리 규칙 (v1.8) ─────────────────────────
+   복구 배너가 오래된 녹음을 계속 보여 주던 원인은 두 가지였다.
+     ① 업로드가 실패해도 오디오는 이미 pending(업로드 대기)에 안전하게 들어가는데
+        parts 를 지우지 않아, 같은 녹음이 '큐'와 '미저장' 두 곳에 남았다.
+     ② 복구를 눌러도 이미 저장된 녹음인지 확인하지 않아 같은 오디오를 또 올렸다.
+   아래 판단을 js/pure.js 에 두어 시간·길이 경계까지 테스트로 고정한다. */
+
+/* 64kbps(8,000 B/s) 기준 대략 길이 — 예전 화면과 같은 어림값 */
+export function approxSecFromBytes(bytes) {
+  return Math.max(0, Math.round((Number(bytes) || 0) / 8000));
+}
+
+/* 배너에 올릴 후보: 아직 정리되지 않았고, 지금 녹음 중인 세션이 아닌 그룹
+   savedKeys: 이미 저장을 마친 세션 id 집합(문자열 배열) */
+export function openPartGroups(groups = [], { currentKey = "", savedKeys = [], minBytes = 2000 } = {}) {
+  const saved = new Set((savedKeys || []).map(String));
+  return (groups || [])
+    .filter((g) => g && (g.bytes || 0) >= minBytes)
+    .filter((g) => String(g.key) !== String(currentKey || ""))
+    .filter((g) => !saved.has(String(g.key)))
+    .sort((a, b) => (b.at || 0) - (a.at || 0));
+}
+
+/* 이미 저장된 녹음인가 — 복구 전에 확인해 중복 업로드를 막는다.
+   과거 버그 때문에 기록의 파일명 스탬프와 started_at 이 '정지 시점'으로 들어가 있다
+   (예: 11:26 녹음 17:12 → 스탬프 11:43). 그래서 시작 시각만 보면 놓친다.
+   기존 기록은 (a) 스탬프 ≈ 그룹 시작 + 길이, (b) 길이 차이 ≤ max(5초, 3%), (c) type 일치
+   세 가지를 **모두** 만족할 때만 중복으로 본다. 하나라도 애매하면 중복이 아니다(자동 폐기 금지).
+   새 기록(결정적 파일명)은 base(세션 태그)가 같으면 그 자체로 중복이다. */
+export function matchedRecordForGroup(group, records = [], { sidTag = "", durTol = 0.03, stampTolMs = 120000 } = {}) {
+  if (!group || !(group.bytes > 0)) return null;
+  const startMs = Number(group.at) || 0;
+  if (!startMs) return null;
+  const sec = approxSecFromBytes(group.bytes);
+  if (sec < 3) return null;
+  const endMs = startMs + sec * 1000;
+  for (const r of records || []) {
+    if (!r || r.demo) continue;
+    /* 새 방식으로 저장된 같은 세션 — 이름에 세션 태그가 들어 있다 */
+    if (sidTag && (String(r.base || "").endsWith("_" + sidTag) || String(r.base || "").includes("_" + sidTag + "r"))) return r;
+    const dur = Number(r.duration_sec) || 0;
+    if (dur < 3) continue;                       // 길이를 모르면 판정하지 않는다
+    const t = Date.parse(r.started_at);
+    if (!Number.isFinite(t)) continue;
+    if (Math.abs(t - endMs) > stampTolMs) continue;      // 스탬프 = 정지 시점이었던 과거 기록
+    if (Math.abs(dur - sec) > Math.max(5, sec * durTol)) continue;
+    if (group.type && r.type && group.type !== r.type) continue;
+    return r;
+  }
+  return null;
+}
+
+/* 세션 id(s<base36>) → 파일 이름 태그. 같은 세션은 언제 저장해도 같은 이름이 되게 한다. */
+export function sessionTag(sid = "") {
+  const s = String(sid || "");
+  const raw = s.startsWith("s") ? s.slice(1) : s;
+  const n = Number.parseInt(raw, 36);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return n.toString(36).slice(-6).padStart(6, "0");
+}
+
+/* 세션 id 에 들어 있던 시작 시각(ms). 키 s<ts> 의 ts 가 없거나 이상하면 0.
+   주의: base36 문자열을 그냥 parseInt 하면 엉뚱한 큰 수가 나온다(예: 고장난 id
+   "s1000000000000" → 36^12). 그런 값으로 new Date().toISOString() 을 하면 RangeError 로
+   복구 배너 전체가 조용히 사라진다(v1.8 테스트에서 발견). 그래서 현실적인 범위만 받는다. */
+export function sessionStartMs(sid = "") {
+  const s = String(sid || "");
+  const raw = s.startsWith("s") ? s.slice(1) : s;
+  if (!/^[0-9a-z]{1,10}$/i.test(raw)) return 0;
+  const n = Number.parseInt(raw, 36);
+  if (!Number.isFinite(n)) return 0;
+  if (n < 1_000_000_000_000 || n > 4_000_000_000_000) return 0;   // 2001 ~ 2096
+  return n;
+}
+
+/* 파일 이름에 쓰는 로컬 스탬프(YYYYMMDD-HHMM). 파이프라인 parse_stamp 와 같은 형식. */
+export function fileStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+/* 녹음 파일의 기본 이름(확장자 제외) — 스탬프는 '녹음 시작 시각'이다.
+   같은 세션(tag)은 언제 저장해도 같은 이름이 되어 중복 사본을 막는다. */
+export function recordingBase({ startedAt = null, type = "work", tag = "" } = {}) {
+  const ms = startedAt ? Date.parse(startedAt) : NaN;
+  const d = Number.isFinite(ms) && ms > 0 ? new Date(ms) : new Date();
+  return `${fileStamp(d)}_${type}_${tag || ""}`;
+}
+
+/* part id "s<sid>:<tag>:<index>" → 태그(녹음기 회전 번호).
+   v1.7 의 2단 id(s<sid>:00001)는 태그가 없으므로 "01" 로 본다 — 그걸 인덱스로 오해하면
+   복구할 때 청크 하나가 파일 하나(수백 개)로 나뉜다(클로드 원본 검토 지적). */
+export function partTag(id = "") {
+  const parts = String(id).split(":");
+  return parts.length >= 3 ? parts[1] : "01";
+}
+
+/* 청크를 녹음기 회전 태그별로 묶는다 — m4a 헤더가 구간마다 따로라 합치면 깨진다. */
+export function groupPartsByTag(parts = []) {
+  const map = new Map();
+  for (const p of parts || []) {
+    const tag = partTag(p?.id);
+    if (!map.has(tag)) map.set(tag, []);
+    map.get(tag).push(p);
+  }
+  /* 태그 안에서는 id 순서(= 청크 번호). at 은 늦게 쓰인 값으로 뒤집힐 수 있다. */
+  for (const list of map.values()) list.sort((a, b) => (String(a.id) < String(b.id) ? -1 : 1));
+  return [...map.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+}
+
+/* 녹음 파일 이름 태그 — 세션 태그 + 회전 번호. 정상 저장과 복구가 **같은 이름**을 쓰게 해
+   findByName 중복 방지와 지문 판정이 한 가지 규칙으로 동작한다(클로드 원본 검토 지적). */
+export function recTagName(sid = "", recTag = 1) {
+  const t = sessionTag(sid);
+  if (!t) return "";
+  return `${t}r${String(recTag || 1).padStart(2, "0")}`;
+}
+
+/* 이름이 이 세션의 태그(회전 포함)를 담고 있는가 */
+export function baseHasSession(base = "", sidTag = "") {
+  if (!sidTag) return false;
+  const b = String(base || "");
+  return b.endsWith("_" + sidTag) || b.includes("_" + sidTag + "r");
+}
+
+/* ── 화자 이름 (v1.8) ─────────────────────────────────────────────
+   전사 JSON 의 speakers/세그먼트 speaker 는 '화자 1' 같은 라벨이거나 비어 있다.
+   사용자가 붙인 이름은 라벨→이름 표(speaker_names)로 두고, 화면에는 이름으로 보여 준다.
+   세그먼트의 원래 라벨은 건드리지 않는다(이름을 다시 바꿀 수 있어야 하므로). */
+export const UNKNOWN_SPEAKER = "*";   // 라벨 없는(화자 미확인) 세그먼트의 키
+
+export function normName(s = "") {
+  try { return String(s).normalize("NFC").trim(); } catch { return String(s || "").trim(); }
+}
+
+export function speakerNameOf(label, names = {}) {
+  const key = String(label ?? "");
+  const v = names && Object.prototype.hasOwnProperty.call(names, key) ? normName(names[key]) : "";
+  return v;
+}
+
+/* 화면에 보여 줄 화자 목록: [{ label(원래 라벨), name(표시 이름), count }] — 문장 수 많은 순 */
+export function speakerRows(segments = [], speakers = [], names = {}) {
+  const rows = new Map();
+  const touch = (label) => {
+    const key = String(label ?? "");
+    if (!rows.has(key)) rows.set(key, { label: key, name: speakerNameOf(key === "" ? UNKNOWN_SPEAKER : key, names), count: 0, order: rows.size });
+    return rows.get(key);
+  };
+  for (const s of segments || []) {
+    const key = String(s?.speakerLabel ?? s?.speaker ?? "");
+    const row = touch(key);
+    row.count += 1;
+  }
+  for (const sp of speakers || []) {
+    const key = String(sp ?? "");
+    if (!key) continue;
+    const hit = [...rows.values()].find((r) => r.label === key);
+    if (!hit) touch(key);
+  }
+  return [...rows.values()].sort((a, b) => b.count - a.count || a.order - b.order);
+}
+
+/* 표시용 매핑 적용 — 세그먼트의 speaker 를 표시 이름으로 바꾼 사본과 화자 목록을 돌려준다.
+   원래 라벨은 speakerLabel 에 남기므로 이름을 다시 바꿀 수 있다. */
+export function applySpeakerNames(segments = [], names = {}) {
+  const out = (segments || []).map((s) => {
+    const label = String(s?.speakerLabel ?? s?.speaker ?? "");
+    /* 라벨이 있으면 라벨→이름, 라벨이 없으면 '*' 지정(녹음 전체 한 사람) */
+    const name = label ? speakerNameOf(label, names) : speakerNameOf(UNKNOWN_SPEAKER, names);
+    return { ...s, speaker: name || label || "", speakerLabel: label };
+  });
+  const seen = [];
+  for (const s of out) {
+    const v = normName(s.speaker || "");
+    if (v && !seen.includes(v)) seen.push(v);
+  }
+  return { segments: out, speakers: seen };
+}
+
+/* 요약·액션 같은 글 속의 "화자 1" 을 이름으로 바꿔 보여 준다("화자 10" 을 건드리지 않게 경계). */
+export function replaceSpeakerRefs(text, names = {}) {
+  const src = String(text ?? "");
+  if (!src) return src;
+  return src.replace(/화자\s?(\d+)(?!\d)/g, (m, d) => {
+    const n = speakerNameOf(`화자 ${d}`, names);
+    return n || m;
+  });
+}
+
+/* 이름 표에서 빈 값은 '지우기'다 — 라벨을 원래대로(화자 1) 되돌린다. */
+export function setSpeakerName(names = {}, label = "", name = "") {
+  const next = { ...(names || {}) };
+  const key = String(label ?? "");
+  const v = normName(name);
+  if (v) next[key] = v; else delete next[key];
+  return next;
+}
+
 /* 예약 녹음 틱이 지금 해야 할 일: "start" | "stop" | null
    startAutoRecording/stopAutoRecording 을 직접 부르지 않고 이 판단만 테스트한다. */
 export function nextAutoAction({
