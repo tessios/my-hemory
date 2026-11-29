@@ -774,7 +774,9 @@ SUMMARY_PROMPT = """너는 사용자 본인의 개인 녹음을 정리하는 비
 
 
 def summarize(segs: list[dict], cfg: dict, hint: str = "") -> dict:
-    transcript = "\n".join(f"[{s['start']:.0f}s] {s.get('speaker','')}: {s['text']}" for s in segs)
+    transcript = "\n".join(
+        (f"[{s['start']:.0f}s] {s.get('speaker','')}: {s['text']}" if s.get("speaker") else f"[{s['start']:.0f}s] {s['text']}")
+        for s in segs)
     head = transcript[:60000]
     prompt = SUMMARY_PROMPT.format(n=len(segs), transcript=head)
     if hint:
@@ -946,7 +948,10 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
     _AUTO_NAMES.clear()
     _AUTO_NAMES.update({lab: {"name": nm, "score": scores.get(lab)} for lab, nm in names.items()})
     auto_named = ", ".join(f"{lab}→{nm}" for lab, nm in names.items())
-    return f"{emb.name} · 클러스터 {len(res.get('clusters') or {})}개" + (f" · 이름 제안 {auto_named}" if auto_named else "")
+    return (f"{emb.name} · 화자 {len(res.get('speakers') or [])}명"
+            f"(후보 {res.get('clusters_all') or len(res.get('clusters') or {})}개)"
+            f" · 미확인 {res.get('unknown_segments') or 0}문장"
+            + (f" · 이름 제안 {auto_named}" if auto_named else ""))
 
 
 def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = False) -> str | None:

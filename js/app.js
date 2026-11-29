@@ -15,7 +15,7 @@ import {
   approxSecFromBytes, openPartGroups, matchedRecordForGroup,
   speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
   setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
-  sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName,
+  sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue } from "./lifecycle.js";
 import {
@@ -1909,10 +1909,8 @@ function renderDayHeader() {
 /* 블록 하단 정보 — 화자/전사 상태 */
 function blockFoot(rec) {
   if (rec.status === "pending") return "전사 대기 · 맥이 처리하면 요약이 채워집니다";
-  const sp = rec.speakers || [];
-  const segs = rec.segments || [];
-  if (sp.length) return `화자 ${sp.length}명 · ${sp.slice(0, 3).join(" · ")}${sp.length > 3 ? ` 외 ${sp.length - 3}명` : ""}`;
-  if (segs.length) return `화자 미확인 · 문장 ${segs.length}개`;
+  const line = speakerSummary(rec.speakers || [], rec.segments || []);
+  if (line) return line;
   return `기록 ${fmtDuration(rec.duration_sec || 0)}`;
 }
 

@@ -65,8 +65,18 @@ MIN_INDEX_RECORDS = 2        # 색인 자격: 서로 다른 기록 2개 이상
 MIN_INDEX_SEC = 30.0         # 색인 자격: 합계 30초 이상
 COHORT_MAX = 50              # 비교군(이름 없는 과거 클러스터 중심) 보관 수
 CLUSTER_THRESHOLD = 0.50     # 같은 녹음 안에서 같은 화자로 묶는 기준
-MIN_CLUSTER_SHARE = 0.06     # 전체 문장의 6% 미만 & 3문장 미만인 클러스터는 가장 가까운 큰 화자로 합친다
 MIN_SPAN_SEC = 1.0           # 너무 짧은 문장은 임베딩이 불안정 → 클러스터링에서 제외
+
+# ── 화자 수 정리(v1.8.8) ─────────────────────────────────────────────
+#   회의 녹음은 2~6초짜리 짧은 문장이 많아 CAM++ 임베딩이 흔들린다. 그 결과 그리디 클러스터링이
+#   117문장을 84조각으로 쪼개 '화자 84명'처럼 보이는 일이 있었다(2026-11-30 실측).
+#   조각을 유사도 없이 큰 화자에 합치면 사람이 섞이므로(순도 0.905 → 0.571),
+#   **말을 많이 한 핵심 k명만 화자로 남기고 나머지는 '화자 미확인'으로 둔다.**
+MAX_CORE_SPEAKERS = 4        # 한 녹음에서 화자로 세울 최대 인원
+CORE_MIN_SEC = 6.0           # 핵심 화자 자격: 이만큼은 말해야 한다
+CORE_MIN_SEGMENTS = 2        # 한 문장짜리 파편은 화자로 세우지 않는다
+CORE_MIN_SHARE = 0.03        # 전체 말소리의 3% 이상
+UNKNOWN_SPEAKER = ""         # 화자 미확인 — 앱이 이 빈 라벨을 '화자 미확인'으로 보여 준다
 MIN_LEARN_SEC = 2.0          # 학습(색인 갱신)에 쓰는 최소 구간
 MIN_LEARN_TOTAL_SEC = 10.0   # 기록 하나가 색인에 기여하려면 그 이름으로 이만큼은 말했어야 한다
 MIN_LEARN_COS = 0.30         # 한 이름의 구간들 중 그 이름 평균과 이보다 덜 닮은 구간은 뺀다
@@ -311,36 +321,37 @@ def cluster_embeddings(vectors: list[np.ndarray], threshold: float = CLUSTER_THR
     return labels
 
 
-def merge_small_clusters(vectors: list[np.ndarray], labels: list[int],
-                         min_share: float = MIN_CLUSTER_SHARE) -> list[int]:
-    """너무 작은 클러스터(잡음·한두 문장)는 가장 가까운 큰 화자로 합친다 — 과분할 방지."""
-    valid = [l for l in labels if l >= 0]
-    if not valid:
-        return labels
-    counts = {c: valid.count(c) for c in set(valid)}
-    total = len(valid)
-    big = [c for c, n in counts.items() if n >= 3 and n >= total * min_share]
-    if not big or len(big) == len(counts):
-        return labels
-    centroids = cluster_centroids(vectors, labels)
-    remap = {}
-    for c in counts:
-        if c in big:
+def pick_core_speakers(sec_by_cluster: dict[int, float], n_by_cluster: dict[int, int],
+                       must: set[int] | None = None, max_core: int = MAX_CORE_SPEAKERS,
+                       min_sec: float = CORE_MIN_SEC, min_segments: int = CORE_MIN_SEGMENTS,
+                       min_share: float = CORE_MIN_SHARE) -> set[int]:
+    """화자로 남길 '핵심 k명'을 고른다 — 나머지 조각은 '화자 미확인'이 된다(v1.8.8).
+
+    · `must`(목소리 색인으로 이름이 확인된 화자)는 언제나 남긴다.
+    · 말한 시간이 max(CORE_MIN_SEC, 전체의 min_share) 이상이고 문장이 min_segments 이상인
+      화자만, 많이 말한 순서로 max_core 명까지.
+    · 아무도 기준을 못 넘으면 가장 큰 화자 하나만 남긴다(전부 미확인은 도움이 안 된다).
+
+    조각을 큰 화자에 유사도 없이 합치던 예전 방식(merge_small_clusters)은 2명짜리 회의를
+    3덩어리로 합치면서 순도를 0.905 → 0.571 로 떨어뜨렸다(2026-11-30 실측). 합치는 대신
+    '미확인'으로 두면 남긴 화자의 순도는 그대로 유지된다.
+    """
+    if not sec_by_cluster:
+        return set()
+    must = set(must or ())
+    total = sum(sec_by_cluster.values()) or 1.0
+    ranked = sorted(sec_by_cluster, key=lambda k: (-sec_by_cluster[k], -n_by_cluster.get(k, 0)))
+    core = [k for k in ranked if k in must]
+    for k in ranked:
+        if k in core:
             continue
-        best, best_sim = None, -1.0
-        for b in big:
-            sim = cosine(centroids.get(c, np.zeros(0, dtype=np.float32)), centroids.get(b, np.zeros(0, dtype=np.float32)))
-            if sim > best_sim:
-                best, best_sim = b, sim
-        if best is not None:
-            remap[c] = best
-    out = [remap.get(l, l) for l in labels]
-    # 번호를 다시 0..n-1 로(등장 순)
-    order = {}
-    for l in out:
-        if l >= 0 and l not in order:
-            order[l] = len(order)
-    return [order.get(l, l) if l >= 0 else l for l in out]
+        if len(core) >= max_core:
+            break
+        if sec_by_cluster[k] >= max(min_sec, min_share * total) and n_by_cluster.get(k, 0) >= min_segments:
+            core.append(k)
+    if not core and ranked and n_by_cluster.get(ranked[0], 0) >= min_segments:
+        core = [ranked[0]]
+    return set(core)
 
 
 def cluster_centroids(vectors: list[np.ndarray], labels: list[int]) -> dict[int, np.ndarray]:
@@ -714,8 +725,12 @@ def _remember_cohort(vp: dict, centroids: dict[int, np.ndarray], matched: dict) 
 
 def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: dict,
                     threshold: float = MATCH_THRESHOLD,
-                    cluster_threshold: float = CLUSTER_THRESHOLD) -> dict:
-    """세그먼트 목록 → {speakers, speaker_names, segments(speaker 채움), clusters, matched}"""
+                    cluster_threshold: float = CLUSTER_THRESHOLD,
+                    max_speakers: int = MAX_CORE_SPEAKERS) -> dict:
+    """세그먼트 목록 → {speakers, speaker_names, segments(speaker 채움), clusters, matched}
+
+    v1.8.8 — 말을 많이 한 핵심 화자 몇 명만 남기고 나머지 조각은 speaker=""(화자 미확인).
+    """
     vecs, idxs = [], []
     for i, s in enumerate(segs):
         try:
@@ -731,49 +746,70 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
     # 혼자 말한 메모면 평균 빼기를 건너뛴다(빼면 화자 성분까지 지워져 과분할된다 — v1.8.5)
     multi = _likely_multi(vecs)
     cen = center_vectors(vecs) if multi else vecs
-    labels = merge_small_clusters(cen, cluster_embeddings(cen, threshold=cluster_threshold))
+    labels = cluster_embeddings(cen, threshold=cluster_threshold)
     centroids = cluster_centroids(vecs, labels)       # ★ 매칭은 색인 표본(평균을 빼지 않은 벡터)과 같은 공간에서
     sec_by_cluster: dict[int, float] = {}
+    n_by_cluster: dict[int, int] = {}
     for i, lab in zip(idxs, labels):
         if lab < 0:
             continue
         seg = segs[i]
         try:
-            sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
+            d = max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
         except Exception:
-            sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + 2.0
+            d = 2.0
+        sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + d
+        n_by_cluster[lab] = n_by_cluster.get(lab, 0) + 1
     # 비교군은 색인에 사람이 한 명뿐일 때만 쓴다 — 둘 이상이면 margin 이 이름끼리 비교하므로
     #   같은 사람의 조각(cluster)들이 비교군으로 쌓여 진짜 이름을 막는 부작용이 있다(2026-11-30 실측).
     single = len((vp.get("people") or {})) == 1
     matched = match_names(centroids, vp, threshold=threshold, sec_by_cluster=sec_by_cluster,
                           cohort=_cohort_vectors(vp) if single else [])
-    cohort_added = _remember_cohort(vp, centroids, matched) if single else 0
-    names = {lab: name for lab, (name, _sim) in matched.items()}
-    # 1초 미만 구간은 앞 화자를 이어받는다. 녹음 첫머리처럼 앞 화자가 없으면
-    # 무조건 화자 1(0번)이 아니라 뒤에 나오는 첫 화자를 쓴다(v1.8.5).
-    first_valid = next((l for l in labels if l >= 0), 0)
+    # ── 핵심 화자만 남긴다(v1.8.8) — 84조각 같은 과분할을 '화자 k명 + 미확인'으로 정리
+    kept = pick_core_speakers(sec_by_cluster, n_by_cluster, must=set(matched),
+                              max_core=max_speakers)
+    order: dict[int, int] = {}                        # 등장 순 번호 — 화자 1, 화자 2 …
+    for lab in labels:
+        if lab >= 0 and lab in kept and lab not in order:
+            order[lab] = len(order)
+    kept_centroids = {lab: centroids[lab] for lab in order if lab in centroids}
+    cohort_added = _remember_cohort(vp, kept_centroids, matched) if single else 0
+
+    def _speaker(lab: int) -> str:
+        if lab in matched:
+            return matched[lab][0]
+        return label_for_cluster(order[lab])
+
+    first_lab = next((lab for lab in labels if lab in order), None)
     out_segs = []
-    last_lab = None
-    for (i, lab) in zip(idxs, labels):
-        if lab < 0:
-            lab = last_lab if last_lab is not None else first_valid
-        last_lab = lab
+    last_speaker: str | None = None
+    for i, lab in zip(idxs, labels):
         s = dict(segs[i])
-        s["speaker"] = names.get(lab) or label_for_cluster(lab)
+        if lab >= 0 and lab in order:
+            s["speaker"] = _speaker(lab)
+            last_speaker = s["speaker"]
+        elif lab < 0:
+            # 1초 미만 구간은 앞 화자를 이어받는다. 녹음 첫머리처럼 앞 화자가 없으면
+            # 무조건 화자 1 이 아니라 뒤에 나오는 첫 화자를 쓴다(v1.8.5).
+            s["speaker"] = last_speaker if last_speaker is not None else (_speaker(first_lab) if first_lab is not None else UNKNOWN_SPEAKER)
+        else:
+            s["speaker"] = UNKNOWN_SPEAKER            # 조각 클러스터 → 화자 미확인
         out_segs.append(s)
     speaker_list: list[str] = []
     for s in out_segs:
         if s["speaker"] and s["speaker"] not in speaker_list:
             speaker_list.append(s["speaker"])
-    speaker_names = {label_for_cluster(lab): nm for lab, nm in names.items()}
+    matched_by_label = {label_for_cluster(order[lab]): v for lab, v in matched.items() if lab in order}
     return {
         "segments": out_segs,
         "speakers": speaker_list,
-        "speaker_names": speaker_names,
-        "clusters": {str(k): len([1 for l in labels if l == k]) for k in centroids},
-        "matched": {label_for_cluster(k): v[0] for k, v in matched.items()},
-        "matched_score": {label_for_cluster(k): v[1] for k, v in matched.items()},
-        "centroids": {label_for_cluster(k): [round(float(x), 5) for x in c] for k, c in centroids.items()},
+        "speaker_names": {lab: v[0] for lab, v in matched_by_label.items()},
+        "clusters": {label_for_cluster(order[k]): n_by_cluster[k] for k in order},
+        "clusters_all": len(sec_by_cluster),
+        "unknown_segments": sum(1 for s in out_segs if not s["speaker"]),
+        "matched": {lab: v[0] for lab, v in matched_by_label.items()},
+        "matched_score": {lab: v[1] for lab, v in matched_by_label.items()},
+        "centroids": {label_for_cluster(order[k]): [round(float(x), 5) for x in c] for k, c in kept_centroids.items()},
         "method": embedder.name,
         "centered": bool(multi),
         "cohort_added": cohort_added,
@@ -801,12 +837,50 @@ def self_test() -> int:
     assert len(vp["people"]["김윤찬"]["samples"]) == 2
     drop_sample(vp, "rec-1")
     assert "rec-1" not in vp["people"]["김윤찬"]["samples"]
+    # 화자 수 정리(v1.8.8) — 큰 화자 몇 명만 남기고 조각은 미확인
+    core = pick_core_speakers({0: 60.0, 1: 30.0, 2: 4.0, 3: 2.0}, {0: 12, 1: 6, 2: 1, 3: 1})
+    assert core == {0, 1}, f"큰 화자만 남겨야 한다: {core}"
+    assert pick_core_speakers({0: 3.0, 1: 2.0}, {0: 1, 1: 1}) == set(), "한 문장짜리 파편은 화자로 세우지 않는다"
+    assert pick_core_speakers({0: 40.0, 1: 5.0}, {0: 9, 1: 2}, must={1}) == {0, 1}, "이름이 붙은 화자는 남긴다"
+    # 2명이 번갈아 말한 12문장 — 화자 2명, 미확인 없음 (임베딩은 가짜로 넣는다)
+    class _SeqEmb:
+        """구간마다 정해진 벡터를 돌려주는 가짜 임베더 — 클러스터링·화자 수 정리만 검사한다."""
+        name = "test"
+
+        def __init__(self, vs):
+            self.vs, self.i = list(vs), 0
+
+        def embed(self, wav):
+            if wav.size == 0:
+                return np.zeros(0, dtype=np.float32)
+            v = self.vs[min(self.i, len(self.vs) - 1)]
+            self.i += 1
+            return v
+
+    a1, b1 = l2(rng.normal(size=16).astype(np.float32)), l2(rng.normal(size=16).astype(np.float32))
+    segs = [{"i": i, "start": i * 4.0, "end": i * 4.0 + 4.0, "text": "x"} for i in range(12)]
+    wav = np.ones(int(SAMPLE_RATE * 4 * 12), dtype=np.float32) * 0.1
+    res = assign_speakers(segs, wav, _SeqEmb([a1, b1] * 6), empty_voiceprints("test"))
+    assert len(res["speakers"]) == 2, f"화자 2명으로 나와야 한다: {res['speakers']}"
+    assert res["unknown_segments"] == 0, f"미확인 {res['unknown_segments']}문장"
+    # 조각투성이 입력 — 큰 화자 2명만 남고 한 문장짜리 조각은 '화자 미확인'
+    frag = [a1, a1, a1, a1, b1, b1, b1, b1] + [l2(rng.normal(size=16).astype(np.float32)) for _ in range(4)]
+    segs = [{"i": i, "start": i * 4.0, "end": i * 4.0 + 4.0, "text": "x"} for i in range(len(frag))]
+    wav = np.ones(int(SAMPLE_RATE * 4 * len(frag)), dtype=np.float32) * 0.1
+    res = assign_speakers(segs, wav, _SeqEmb(frag), empty_voiceprints("test"))
+    assert len(res["speakers"]) == 2, f"화자 2명 + 미확인: {res['speakers']}"
+    assert res["unknown_segments"] >= 1, "한 문장짜리 조각은 화자로 세우지 않는다"
+    assert any(s["speaker"] == UNKNOWN_SPEAKER for s in res["segments"]), res["segments"]
     # 짧은 문장은 앞 문장 화자를 이어 받는다
-    segs = [{"i": 0, "start": 0, "end": 2, "text": "a"}, {"i": 1, "start": 2, "end": 2.3, "text": "b"}]
-    wav = np.concatenate([np.ones(SAMPLE_RATE * 2, dtype=np.float32) * 0.1, np.zeros(int(0.3 * SAMPLE_RATE), dtype=np.float32)])
+    segs = [{"i": 0, "start": 0, "end": 4, "text": "a"}, {"i": 1, "start": 4, "end": 4.3, "text": "b"}]
+    wav = np.concatenate([np.ones(int(SAMPLE_RATE * 4), dtype=np.float32) * 0.1, np.zeros(int(0.3 * SAMPLE_RATE), dtype=np.float32)])
     res = assign_speakers(segs, wav, Embedder("mfcc"), empty_voiceprints("mfcc"))
     assert res["segments"][0]["speaker"] == res["segments"][1]["speaker"], res["segments"]
-    assert res["segments"][0]["speaker"].startswith("화자"), "색인이 없으면 화자 N 으로만 나뉜다"
+    # 짧은 문장은 앞 문장 화자를 이어 받는다
+    segs = [{"i": 0, "start": 0, "end": 4, "text": "a"}, {"i": 1, "start": 4, "end": 4.3, "text": "b"}]
+    wav = np.concatenate([np.ones(int(SAMPLE_RATE * 4), dtype=np.float32) * 0.1, np.zeros(int(0.3 * SAMPLE_RATE), dtype=np.float32)])
+    res = assign_speakers(segs, wav, Embedder("mfcc"), empty_voiceprints("mfcc"))
+    assert res["segments"][0]["speaker"] == res["segments"][1]["speaker"], res["segments"]
     print("voice self-test ok · method:", Embedder("mfcc").name)
     try:
         probe = Embedder("auto")

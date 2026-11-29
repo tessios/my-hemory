@@ -457,6 +457,20 @@ export function baseHasSession(base = "", sidTag = "") {
    세그먼트의 원래 라벨은 건드리지 않는다(이름을 다시 바꿀 수 있어야 하므로). */
 export const UNKNOWN_SPEAKER = "*";   // 라벨 없는(화자 미확인) 세그먼트의 키
 
+/* 타임라인 카드 하단 문구 — 화자 수 + 이름 + '화자 미확인' 문장 수(v1.8.8).
+   파이프라인이 과분할된 조각을 미확인으로 두므로, 몇 명인지와 몇 문장이 미확인인지 함께 보여 준다. */
+export function speakerSummary(speakers = [], segments = []) {
+  const list = [...new Set((speakers || []).map((s) => String(s || "").trim()).filter(Boolean))];
+  const segs = (segments || []).length;
+  const unknown = (segments || []).filter((s) => !String(s?.speaker ?? "").trim()).length;
+  if (list.length) {
+    const head = `화자 ${list.length}명 · ${list.slice(0, 3).join(" · ")}${list.length > 3 ? ` 외 ${list.length - 3}명` : ""}`;
+    return unknown ? `${head} · 미확인 ${unknown}문장` : head;
+  }
+  if (segs) return unknown === segs ? `화자 미확인 · 문장 ${segs}개` : `화자 미확인 ${unknown}문장`;
+  return "";
+}
+
 export function normName(s = "") {
   /* 파이프라인 norm_name 과 같은 규칙 — NFC + 가운데 연속 공백 하나로.
      (앞뒤만 자르면 "김 윤찬"과 "김윤찬"이 다른 키가 되어 색인이 갈라진다 — 클로드 검토) */

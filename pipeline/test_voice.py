@@ -23,6 +23,23 @@ def vec(seed, dim=16, noise=0.0):
     return hv.l2(v)
 
 
+class SeqEmbedder:
+    """구간마다 정해진 벡터를 돌려주는 가짜 임베더 — 모델 없이 화자 분리 로직을 검사한다."""
+
+    name = "test"
+
+    def __init__(self, *vs):
+        self.vs = list(vs)
+        self.i = 0
+
+    def embed(self, wav):
+        if wav.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        v = self.vs[min(self.i, len(self.vs) - 1)]
+        self.i += 1
+        return v
+
+
 class TestVoice(unittest.TestCase):
     def test_cosine(self):
         a = vec(1)
@@ -114,16 +131,60 @@ class TestVoice(unittest.TestCase):
         self.assertEqual(hv.match_names({0: vec(1, dim=16)}, vp, threshold=0.1, sec_by_cluster={0: 30}), {})
 
     def test_assign_speakers_labels_and_names(self):
-        segs = [{"i": 0, "start": 0, "end": 2, "text": "a"}, {"i": 1, "start": 2, "end": 4, "text": "b"}]
-        sr = hv.SAMPLE_RATE
-        wav = np.concatenate([np.sin(np.arange(sr * 2) * 0.05).astype(np.float32),
-                              np.sin(np.arange(sr * 2) * 0.5).astype(np.float32) * 0.8])
-        emb = hv.Embedder("mfcc")
+        segs = [{"i": i, "start": i * 4, "end": i * 4 + 4, "text": "x"} for i in range(8)]
+        wav = np.ones(hv.SAMPLE_RATE * 4 * 8, dtype=np.float32) * 0.1
+        emb = SeqEmbedder(*([vec(1)] * 4 + [vec(9)] * 4))
         res = hv.assign_speakers(segs, wav, emb, hv.empty_voiceprints(emb.name))
-        self.assertEqual(len(res["segments"]), 2)
-        for s in res["segments"]:
-            self.assertTrue(s["speaker"].startswith("화자"), s)
-        self.assertTrue(all(isinstance(x, str) for x in res["speakers"]))
+        self.assertEqual(len(res["segments"]), 8)
+        self.assertEqual(res["speakers"], ["화자 1", "화자 2"])
+        self.assertEqual(res["unknown_segments"], 0)
+
+    def test_assign_speakers_uses_index_name(self):
+        vp = hv.empty_voiceprints("test")
+        hv.upsert_sample(vp, "김윤찬", "r1", [vec(1)], sec=40)
+        hv.upsert_sample(vp, "김윤찬", "r2", [vec(1, noise=0.02)], sec=40)
+        segs = [{"i": i, "start": i * 4, "end": i * 4 + 4, "text": "x"} for i in range(8)]
+        wav = np.ones(hv.SAMPLE_RATE * 4 * 8, dtype=np.float32) * 0.1
+        emb = SeqEmbedder(*([vec(1, noise=0.03)] * 4 + [vec(9)] * 4))
+        res = hv.assign_speakers(segs, wav, emb, vp, threshold=0.5)
+        self.assertIn("김윤찬", res["speakers"], "색인에 있는 목소리는 이름으로 나온다")
+        self.assertEqual(res["speaker_names"].get("화자 1"), "김윤찬")
+
+    def test_pick_core_speakers_rules(self):
+        # 많이 말한 순서로 max_core 명까지, 한 문장짜리 조각은 제외
+        kept = hv.pick_core_speakers({0: 100.0, 1: 40.0, 2: 9.0, 3: 3.0}, {0: 20, 1: 10, 2: 2, 3: 1})
+        self.assertEqual(kept, {0, 1, 2})
+        self.assertEqual(hv.pick_core_speakers({i: 10.0 for i in range(9)}, {i: 4 for i in range(9)}), {0, 1, 2, 3},
+                         "핵심 화자는 MAX_CORE_SPEAKERS 명까지만")
+        self.assertEqual(hv.pick_core_speakers({0: 10.0, 7: 4.0}, {0: 4, 7: 2}, must={7}), {0, 7},
+                         "이름이 붙은 화자는 말이 적어도 남긴다")
+
+    def test_assign_speakers_drops_fragments_to_unknown(self):
+        """v1.8.8 — 84조각처럼 과분할된 입력에서도 화자는 몇 명만 남는다."""
+        def spike(i, dim=64):
+            v = np.zeros(dim, dtype=np.float32)
+            v[i % dim] = 1.0
+            v[(i * 7 + 3) % dim] = 0.05
+            return hv.l2(v)
+        n = 40
+        segs = [{"i": i, "start": i * 4, "end": i * 4 + 4, "text": "x"} for i in range(n)]
+        wav = np.ones(hv.SAMPLE_RATE * 4 * n, dtype=np.float32) * 0.1
+        vs = [spike(0)] * 10 + [spike(1)] * 6 + [spike(10 + i) for i in range(n - 16)]   # 24개 조각
+        res = hv.assign_speakers(segs, wav, SeqEmbedder(*vs), hv.empty_voiceprints("test"))
+        self.assertEqual(len(res["speakers"]), 2, res["speakers"])
+        self.assertGreaterEqual(res["unknown_segments"], n - 20)
+        self.assertGreater(res["clusters_all"], 10, "후보 조각 수는 그대로 보고한다")
+        labels = {s["speaker"] for s in res["segments"]}
+        self.assertIn(hv.UNKNOWN_SPEAKER, labels, "조각은 '화자 미확인'으로")
+
+    def test_one_short_speaker_still_kept(self):
+        """아무도 기준을 못 넘으면 가장 큰 화자 하나는 남긴다(전부 미확인은 도움이 안 된다)."""
+        n = 6
+        segs = [{"i": i, "start": i * 4, "end": i * 4 + 4, "text": "x"} for i in range(n)]
+        wav = np.ones(hv.SAMPLE_RATE * 4 * n, dtype=np.float32) * 0.1
+        res = hv.assign_speakers(segs, wav, SeqEmbedder(*[vec(1), vec(1)] + [vec(20 + i) for i in range(n - 2)]),
+                                 hv.empty_voiceprints("test"))
+        self.assertEqual(len(res["speakers"]), 1, res["speakers"])
 
     def test_label_for_cluster(self):
         self.assertEqual(hv.label_for_cluster(0), "화자 1")
