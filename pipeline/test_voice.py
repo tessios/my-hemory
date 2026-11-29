@@ -240,6 +240,51 @@ class TestVoiceprintFiles(unittest.TestCase):
         self.assertEqual(hv.load_voiceprints(be, "sherpa")["method"], "sherpa")
         self.assertEqual(hv.load_voiceprints(be, "resemblyzer")["people"], {})
 
+class TestPipelineFixes(unittest.TestCase):
+    """v1.8.5 — 상주 감시 초기화와 반복 실패 처리."""
+
+    def setUp(self):
+        import tempfile
+        import hemory_pipeline as hp
+        self.hp = hp
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_state = hp.STATE_DIR
+        hp.STATE_DIR = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.hp.STATE_DIR = self.old_state
+        self.tmp.cleanup()
+
+    def test_watch_initializes_last_voice(self):
+        src = (Path(__file__).resolve().parent / "hemory_pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("last_voice = time.time()", src,
+                      "last_voice 초기화가 없으면 목소리 색인 학습이 매 회차 UnboundLocalError 로 죽는다")
+
+    def test_failure_counter_moves_broken_file_to_trash(self):
+        class Be:
+            kind = "drive"
+            def __init__(self):
+                self.moves = []
+            def folder(self, name):
+                return name
+            def move(self, item, dest):
+                self.moves.append((item["name"], dest))
+        be = Be()
+        item = {"name": "20261129-2025_work_mr5k9u.m4a", "base": "20261129-2025_work_mr5k9u", "folder_id": "_inbox"}
+        cfg = {"trash": "_trash"}
+        for _ in range(self.hp.MAX_FAILS - 1):
+            self.hp._note_failure(be, item, cfg, "Invalid data found")
+        self.assertEqual(be.moves, [], "아직 휴지통으로 보내지 않는다")
+        self.hp._note_failure(be, item, cfg, "Invalid data found")
+        self.assertEqual(be.moves, [(item["name"], "_trash")], "3회 실패하면 휴지통으로")
+        self.assertEqual(self.hp._load_failures(), {}, "보낸 뒤에는 실패 기록을 지운다")
+
+    def test_success_clears_failure(self):
+        vp = self.hp._load_failures()
+        self.hp._save_failures({"x.m4a": {"attempts": 1}})
+        self.hp._clear_failure("x.m4a")
+        self.assertEqual(self.hp._load_failures(), {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

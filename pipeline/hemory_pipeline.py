@@ -1143,6 +1143,64 @@ def scan_inbox(be, cfg: dict, need_stable: bool = False, quiet: bool = False) ->
     return items
 
 
+MAX_FAILS = 3               # 같은 파일이 이만큼 실패하면 휴지통으로 보내 다음 파일 처리를 막지 않게 한다
+
+
+def _failures_path() -> Path:
+    return STATE_DIR / "failures.json"
+
+
+def _load_failures() -> dict:
+    try:
+        return json.loads(_failures_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_failures(data: dict) -> None:
+    try:
+        _failures_path().parent.mkdir(parents=True, exist_ok=True)
+        _failures_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _clear_failure(name: str) -> None:
+    data = _load_failures()
+    if name in data:
+        data.pop(name, None)
+        _save_failures(data)
+
+
+def _note_failure(be, item: dict, cfg: dict, err) -> None:
+    """처리 실패를 세고, 반복 실패(깨진 m4a 등)는 휴지통으로 보낸다.
+
+    깨진 오디오는 몇 번을 다시 해도 같은 오류라, 그대로 두면 15초마다 재시도하며
+    뒤 파일 처리를 막고 로그를 채운다(2026-11-30 실측: 11/29 20:25 파일이 12시간 막힘).
+    """
+    name = item.get("name", "")
+    data = _load_failures()
+    rec = data.get(name) or {"attempts": 0}
+    rec["attempts"] = int(rec.get("attempts", 0)) + 1
+    rec["last_error"] = str(err)[:200]
+    rec["at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    data[name] = rec
+    if rec["attempts"] >= MAX_FAILS:
+        try:
+            trash = be.folder(cfg.get("trash", "_trash"))
+            if be.kind == "local":
+                dest = Path(trash) / name
+                if Path(item["path"]).parent != Path(trash):
+                    shutil.move(item["path"], dest)
+            elif item.get("folder_id") != trash:
+                be.move(item, trash)
+            log(f"  ! {name}: {rec['attempts']}회 실패 → 휴지통으로 보냄(복원 30일): {rec['last_error']}")
+            data.pop(name, None)
+        except Exception as e:  # noqa: BLE001
+            log(f"  ! {name}: 휴지통 이동 실패: {e}")
+    _save_failures(data)
+
+
 def run_once(cfg: dict, dry: bool = False, limit: int | None = None, force: bool = False,
              quiet: bool = False, need_stable: bool = False) -> int:
     global _CFG_REF
@@ -1185,10 +1243,13 @@ def run_once(cfg: dict, dry: bool = False, limit: int | None = None, force: bool
             try:
                 if process_one(be, it, cfg, dry=dry, force=force):
                     done += 1
+                    _clear_failure(it.get("name", ""))
             except AuthError:
                 raise
             except Exception as e:
                 log(f"  ! 실패 {it['name']}: {e}")
+                if not dry:
+                    _note_failure(be, it, cfg, e)
         if not quiet or done:
             log(f"완료 {done}건")
         if not dry:
@@ -1392,6 +1453,7 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
                  watch_interval_sec=interval)
     last_beat = 0.0
     last_resum = time.time()          # 시작 직후엔 몰아서 하지 않는다(전사 우선)
+    last_voice = time.time()          # v1.8.5: 목소리 색인 학습 타이머 초기화(초기화가 없어 매 회차 UnboundLocalError)
     cycles = 0
     total_done = 0
     while not _STOP["flag"]:
