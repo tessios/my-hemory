@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Hemory 개인용 — 365일 지난 녹음 자동 정리
-=======================================
+Hemory 개인용 — (수동 전용) 오래된 녹음 정리 도구
+================================================
 
-`Hemory-개인녹음/` 아래에서 만든 지 N일(기본 365일)이 지난 오디오와 그 전사 JSON 을
-`_trash/YYYY-MM/` 로 옮깁니다. `--purge` 를 주면 `_trash` 안에서 다시 N일(기본 30일) 지난 것을 실제로 삭제합니다.
-(구글 드라이브 백엔드에서는 실제 삭제 대신 휴지통 이동을 씁니다.)
+2026-11-29 사용자 지시로 **자동 실행을 완전히 껐습니다**. 파이프라인(--watch)·run-hemory.sh·
+launchd 어디에서도 이 스크립트를 부르지 않습니다. 녹음은 사용자가 앱에서 직접 지울 때만 지워집니다.
+
+그래도 필요할 때 손으로 돌릴 수 있게 도구는 남겨 둡니다. 실수로 자동화에 끼어들지 않도록
+--dry-run 이 아니면 --yes 를 반드시 함께 줘야 하고, retention_days 가 0(기본)이면 아무 것도 하지 않습니다.
 
 사용 예
-  python3 hemory_prune.py --dry-run          # 무엇이 정리될지 미리 보기
-  python3 hemory_prune.py                    # 365일 지난 것 → _trash 로 이동
-  python3 hemory_prune.py --purge            # _trash 에서 30일 지난 것 삭제
-  python3 hemory_prune.py --backend drive --days 365
+  python3 hemory_prune.py --dry-run              # 무엇이 정리될지 미리 보기
+  python3 hemory_prune.py --days 365 --yes       # 365일 지난 것 → _trash 로 이동(수동)
+  python3 hemory_prune.py --purge --yes          # _trash 에서 30일 지난 것 삭제(수동)
 """
 from __future__ import annotations
 
@@ -117,6 +118,7 @@ def main() -> None:
     ap.add_argument("--backend", choices=["local", "drive"], default=None)
     ap.add_argument("--root", default=None)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true", help="실제로 옮기기/지우기(수동 실행 확인). 없으면 dry-run")
     ap.add_argument("--config", type=Path, default=None)
     args = ap.parse_args()
 
@@ -125,27 +127,33 @@ def main() -> None:
         cfg["backend"] = args.backend
     if args.root:
         cfg["local_root"] = args.root
-    days = args.days or cfg.get("retention_days", 365)
+    days = args.days if args.days is not None else cfg.get("retention_days", 0)
+    if not days or days <= 0:
+        log("자동 정리는 꺼져 있습니다(retention_days=0). 손으로 돌리려면 --days 365 처럼 기간을 지정하세요.")
+        return
+    dry = args.dry_run or not args.yes
+    if dry and not args.dry_run:
+        log("! 실제로 옮기려면 --yes 를 함께 주세요. 지금은 미리보기(dry-run)로 실행합니다.")
     purge_days = (args.purge_days if args.purge_days is not None else 30) if args.purge else None
 
     ensure_dirs(cfg)
     be = make_backend(cfg)
-    log(f"정리 시작 · 백엔드={be.kind} · 보관 {days}일 · dry_run={args.dry_run}")
+    log(f"정리 시작(수동) · 백엔드={be.kind} · 보관 {days}일 · dry_run={dry}")
     try:
-        res = prune_local(be, cfg, days, args.dry_run, purge_days) if be.kind == "local" \
-            else prune_drive(be, cfg, days, args.dry_run, purge_days)
+        res = prune_local(be, cfg, days, dry, purge_days) if be.kind == "local" \
+            else prune_drive(be, cfg, days, dry, purge_days)
     except AuthError as e:
         log(f"! 인증 실패 — 정리 건너뜀: {e}")
         return
 
     for m in res["moved"]:
-        log(f"  {'[dry] ' if args.dry_run else ''}이동: {m['file']} ({m['age_days']}일)")
+        log(f"  {'[dry] ' if dry else ''}이동: {m['file']} ({m['age_days']}일)")
     for p in res["purged"]:
-        log(f"  {'[dry] ' if args.dry_run else ''}삭제: {p}")
+        log(f"  {'[dry] ' if dry else ''}삭제: {p}")
     log(f"이동 {len(res['moved'])}건 · 삭제 {len(res['purged'])}건 · 보존 {res['kept']}건")
 
     record = {"at": now_local().isoformat(timespec="seconds"), "backend": be.kind, "days": days,
-              "moved": res["moved"], "purged": res["purged"], "kept": res["kept"], "dry_run": args.dry_run}
+              "moved": res["moved"], "purged": res["purged"], "kept": res["kept"], "dry_run": dry}
     if be.kind == "local":
         logdir = Path(cfg["local_root"]) / cfg["state"]
         logdir.mkdir(parents=True, exist_ok=True)

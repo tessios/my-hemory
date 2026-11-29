@@ -2791,7 +2791,7 @@ async function renderSettings() {
     <div class="srow"><span class="k">로그인 유지</span><span class="v">${connState()}</span></div>
     <div class="srow"><span class="k">마지막 동기화</span><span class="v">${lastSync ? lastSync.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) : "—"}</span></div>
     <div class="srow"><span class="k">저장 위치</span><span class="v">내 드라이브 / ${esc(CONFIG.rootFolder)}</span></div>
-    <div class="srow"><span class="k">보관 기간</span><span class="v">${CONFIG.retentionDays}일 지나면 자동 정리</span></div>
+    <div class="srow"><span class="k">자동 삭제</span><span class="v">없음 · 직접 지울 때만 지워집니다</span></div>
     <button class="btn btn-line btn-block" id="s-sync">지금 동기화</button>
     ${S.mode === "live" && !drive.tokenValid ? '<button class="btn btn-line btn-block" id="s-reconnect">다시 연결</button>' : ""}
     ${S.mode === "live" ? '<button class="btn btn-ghost btn-block" id="s-out">연결 해제</button>' : '<button class="btn btn-ghost btn-block" id="s-login">Google 연결</button>'}

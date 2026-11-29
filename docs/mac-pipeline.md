@@ -92,7 +92,7 @@ printf 'export GEMINI_API_KEY="AIza..."\n' > ~/.config/hemory/env && chmod 600 ~
 | `asr.vad` | `{ "enabled": true, "min_silence_ms": 600, "threshold": 0.5 }` — 침묵 구간을 건너뛰고 말한 구간만 전사 | 기본값 그대로(켜기) 권장 |
 | `diarization.method` | `auto` / `pyannote` / `gemini` / `none` | `auto` |
 | `summary.model` | Gemini 모델 | `gemini-3.6-flash` |
-| `retention_days` | 보관 일수 | `365` |
+| `retention_days` | 보관 일수 | `0` (0 = 자동 정리 안 함) |
 
 ### 침묵 구간 자동 건너뛰기 (VAD, 기본 켜짐)
 
@@ -109,7 +109,7 @@ printf 'export GEMINI_API_KEY="AIza..."\n' > ~/.config/hemory/env && chmod 600 ~
 cd ~/hemory-pipeline && source .venv/bin/activate
 python3 hemory_pipeline.py --once --dry-run     # 무엇을 처리할지 미리 확인
 python3 hemory_pipeline.py --once               # 실제 처리
-python3 hemory_prune.py --dry-run               # 365일 지난 파일 미리 확인
+python3 hemory_prune.py --dry-run               # (수동 전용) 무엇이 정리될지 미리 확인
 ```
 
 로직만 검사하고 싶으면(모델·키 없이): `python3 hemory_pipeline.py --self-test`
@@ -126,7 +126,7 @@ launchctl list | grep hemory
 tail -f ~/Library/Logs/hemory-pipeline.log
 ```
 
-- `run-hemory.sh` 가 **전사 + 365일 정리**를 한 번에 수행합니다.
+- `run-hemory.sh` 는 **전사만** 수행합니다(자동 정리 없음).
 - 맥이 잠자기 상태면 깨어날 때 실행됩니다(놓친 주기는 1회).
 - 정지: `launchctl unload ~/Library/LaunchAgents/com.hemory.pipeline.plist`
 
@@ -156,7 +156,14 @@ tail -f ~/Library/Logs/hemory-pipeline.log
 | `폴더가 없습니다` | 드라이브 동기화 경로 오타, 또는 드라이브 앱이 로그아웃됨 |
 | 전사는 되는데 요약이 빔 | 요약 단계 실패(키/쿼터). 전사 JSON은 저장되므로 나중에 `--force` 로 재처리 |
 
-## 8. 365일 자동 정리 정책
+## 8. 오래된 녹음 정리 정책 — 자동 삭제 없음 (2026-11-29 변경)
+
+> 사용자 지시로 **자동 삭제를 완전히 껐습니다**. 녹음은 사용자가 앱에서 직접 지울 때만 지워집니다.
+> 파이프라인(`--watch`)·`run-hemory.sh`·launchd 어디에서도 정리(prune)를 부르지 않고,
+> `retention_days` 기본값은 `0`(자동 정리 안 함)입니다. `hemory_prune.py` 는 수동 실행 전용 도구로만 남아 있으며
+> `--yes` 없이는 미리보기만 합니다.
+
+아래는 2026-11-29 이전 정책의 기록입니다.
 
 - `hemory_prune.py`: 만든 지 365일 지난 오디오+JSON 을 `_trash/YYYY-MM/` 로 이동(삭제 아님).
 - `--purge`: `_trash` 에서 30일 지난 것만 실제 삭제. `run-hemory.sh` 는 이 옵션으로 돌므로 **총 395일 뒤 완전 삭제**.

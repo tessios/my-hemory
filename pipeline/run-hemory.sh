@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Hemory 개인용 — 맥에서 전사 파이프라인 + 365일 정리 실행
+# Hemory 개인용 — 맥에서 전사·요약 파이프라인 실행 (자동 삭제 없음)
 # launchd/cron 에서 호출합니다. 로그: ~/Library/Logs/hemory-pipeline.log
 #   HEMORY_WATCH=1  : 상주 감시(기본 15초 폴링)로 돈다 — launchd KeepAlive 와 함께 쓴다
 #   HEMORY_INTERVAL : 폴링 간격(초, 기본 15)
@@ -23,7 +23,7 @@ if [ -x "$HEMORY_DIR/.venv/bin/python" ]; then PY="$HEMORY_DIR/.venv/bin/python"
 
 # 상주 감시 모드: 프로세스가 계속 살아 있고, 15초마다 _inbox 를 훑는다.
 #   whisper 모델은 시작할 때 한 번만 메모리에 올린다(예전 30분 원샷은 매번 3~10초 재로드).
-#   365일 정리(prune)는 감시 프로세스가 1시간마다 스스로 실행한다.
+#   자동 삭제는 하지 않는다 — 녹음은 사용자가 직접 지울 때만 지워진다(2026-11-29).
 if [ "${HEMORY_WATCH:-0}" = "1" ]; then
   echo "" >> "$LOG"
   echo "===== $(date '+%Y-%m-%d %H:%M:%S') pipeline --watch ${INTERVAL}s =====" >> "$LOG"
@@ -33,6 +33,3 @@ fi
 echo "" >> "$LOG"
 echo "===== $(date '+%Y-%m-%d %H:%M:%S') pipeline =====" >> "$LOG"
 "$PY" hemory_pipeline.py --once --config "$CONFIG" >> "$LOG" 2>&1 || echo "pipeline 실패" >> "$LOG"
-
-echo "===== $(date '+%Y-%m-%d %H:%M:%S') prune =====" >> "$LOG"
-"$PY" hemory_prune.py --purge --config "$CONFIG" >> "$LOG" 2>&1 || echo "prune 실패" >> "$LOG"

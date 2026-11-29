@@ -308,6 +308,18 @@ test("기기 이름 표는 Drive 보다 최신일 때만 우선한다", () => {
   assert.match(appSrc, /delete S\.spkNames\[base\];/);
 });
 
+test("365일 자동 삭제는 꺼져 있다 (2026-11-29 사용자 지시)", () => {
+  const cfg = readFileSync(join(root, "js", "config.js"), "utf8");
+  assert.ok(!/retentionDays/.test(cfg), "앱 설정에 보관 기간이 남아 있으면 안 된다");
+  assert.ok(!/지나면 자동 정리/.test(appSrc), "설정 화면에 자동 정리 문구가 남아 있으면 안 된다");
+  assert.match(appSrc, /자동 삭제<\/span><span class="v">없음/);
+  const pipe = readFileSync(join(root, "pipeline", "hemory_pipeline.py"), "utf8");
+  assert.ok(!/_run_prune|PRUNE_INTERVAL_SEC/.test(pipe), "파이프라인이 정리를 자동 실행하면 안 된다");
+  assert.match(pipe, /"retention_days": 0/);
+  const sh = readFileSync(join(root, "pipeline", "run-hemory.sh"), "utf8");
+  assert.ok(!/hemory_prune/.test(sh), "실행 스크립트가 prune 을 부르면 안 된다");
+});
+
 test("README·버전 표기", () => {
   assert.match(readme, /\*\*v1\.8\.0\*\*/);
 });

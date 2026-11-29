@@ -54,7 +54,7 @@ GROWING_SKIP_SEC = 10              # 방금 올라온 파일은 이만큼 기다
 GROWING_STABLE_SEC = 4            # 상주 감시에서 크기가 이만큼 지켜봐도 같아야 다 올라온 것으로 본다
 WATCH_INTERVAL_SEC = 15            # 상주 감시 폴링 간격(초)
 WATCH_HEARTBEAT_SEC = 300          # 조용할 때 대기 로그를 남기는 간격(초)
-PRUNE_INTERVAL_SEC = 3600          # 상주 감시 중 365일 정리를 다시 도는 간격(초)
+# 2026-11-29 사용자 지시: 365일 자동 정리(prune)를 완전히 끕니다. 녹음은 사용자가 직접 지울 때만 지웁니다.
 RESUMMARIZE_INTERVAL_SEC = 1800    # 상주 감시 중 '요약이 빈 기록'을 다시 채우는 간격(초)
 DEADMAN_SEC = 3 * 3600             # 마지막 성공이 이보다 오래되면 경고
 
@@ -150,7 +150,7 @@ DEFAULTS = {
     "inbox": "_inbox",
     "trash": "_trash",
     "state": "_state",
-    "retention_days": 365,
+    "retention_days": 0,          # 0 = 자동 정리 안 함(사용자 지시)
     "asr": {
         "engine": "auto",                   # auto | whisper | gemini
         "whisper_model": "medium",          # tiny/base/small/medium/large-v3/large-v3-turbo
@@ -1272,24 +1272,6 @@ def _sleep_until_stop(sec: float) -> None:
         time.sleep(max(0.05, min(0.5, end - time.time())))
 
 
-def _run_prune(config_path: Path | None) -> None:
-    prune = Path(__file__).with_name("hemory_prune.py")
-    if not prune.exists():
-        return
-    cmd = [sys.executable, str(prune), "--purge"]
-    if config_path:
-        cmd += ["--config", str(config_path)]
-    log("· 365일 정리(prune) 실행")
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-        for line in (r.stdout or "").strip().splitlines()[-3:]:
-            log("  " + line)
-        if r.returncode != 0:
-            log(f"  ! prune 실패({r.returncode}): {(r.stderr or '').strip()[:200]}")
-    except Exception as e:
-        log(f"  ! prune 실행 실패: {e}")
-
-
 def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limit: int | None = None,
           force: bool = False, config_path: Path | None = None) -> None:
     """상주 감시(준실시간). 모델을 시작할 때 한 번만 올리고 interval 초마다 _inbox 를 훑는다."""
@@ -1307,7 +1289,6 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
                  watch_started_at=now_local().isoformat(timespec="seconds"),
                  watch_interval_sec=interval)
     last_beat = 0.0
-    last_prune = 0.0
     last_resum = time.time()          # 시작 직후엔 몰아서 하지 않는다(전사 우선)
     cycles = 0
     total_done = 0
@@ -1334,9 +1315,6 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
             st = read_status()
             log(f"대기 중 · {cycles}회 확인 · 누적 처리 {total_done}건 · 마지막 성공 {st.get('last_success_at', '-')}")
             last_beat = now
-        if now - last_prune >= PRUNE_INTERVAL_SEC:
-            _run_prune(config_path)
-            last_prune = time.time()
         # Gemini 장애로 요약만 빈 기록을 스스로 다시 채운다(오늘 것만·한 번에 5건)
         if now - last_resum >= RESUMMARIZE_INTERVAL_SEC:
             last_resum = time.time()
