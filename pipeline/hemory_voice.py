@@ -57,7 +57,8 @@ def VOICEPRINT_FILE_BY_METHOD(method: str) -> str:
 #   다른 녹음(같은 사람·다른 상황) 0.45~0.69. 다른 사람은 보통 0.2~0.45 로 갈린다.
 #   · 같은 녹음 안 클러스터링은 0.50 — 같은 사람을 쪼개지 않으면서 다른 사람은 나눈다.
 #   · 이름 자동 부여는 0.62 — 잘못 붙는 것보다 안 붙는 편이 낫다(앱에서 고칠 수 있으므로).
-MATCH_THRESHOLD = 0.68       # 클러스터 '중심' 단위 실측 기준(클로드 검토: 창 단위와 스케일이 다르다)
+MATCH_THRESHOLD = 0.60       # 클러스터 '중심' 단위 — 2026-11-30 실측: 같은 사람 다른 녹음 0.56~0.63(혼자 메모 0.81),
+                             #   다른 사람 0.33~0.55. 0.68 은 같은 사람도 놓쳐 0.60 으로 낮췄다(여유는 MATCH_MARGIN 이 맡는다)
 MATCH_MARGIN = 0.08          # 1등과 2등(또는 비교군)의 차이가 이보다 작으면 붙이지 않는다
 MIN_NAME_SEC = 15.0          # 이름을 붙이려면 그 화자의 말소리가 이만큼은 있어야 한다
 MIN_INDEX_RECORDS = 2        # 색인 자격: 서로 다른 기록 2개 이상
@@ -696,7 +697,7 @@ def _cohort_vectors(vp: dict) -> list[np.ndarray]:
 def _remember_cohort(vp: dict, centroids: dict[int, np.ndarray], matched: dict) -> int:
     """이름이 붙지 않은 화자 중심을 비교군으로 쌓는다 — 색인에 사람이 하나뿐일 때
     margin 이 무의미해지는 것을 막는다(클로드 검토). 색인에 사람이 있을 때만 쌓는다."""
-    if not (vp.get("people") or {}):
+    if len((vp.get("people") or {})) != 1:
         return 0
     lst = vp.setdefault("cohort", [])
     added = 0
@@ -741,9 +742,12 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
             sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
         except Exception:
             sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + 2.0
+    # 비교군은 색인에 사람이 한 명뿐일 때만 쓴다 — 둘 이상이면 margin 이 이름끼리 비교하므로
+    #   같은 사람의 조각(cluster)들이 비교군으로 쌓여 진짜 이름을 막는 부작용이 있다(2026-11-30 실측).
+    single = len((vp.get("people") or {})) == 1
     matched = match_names(centroids, vp, threshold=threshold, sec_by_cluster=sec_by_cluster,
-                          cohort=_cohort_vectors(vp))
-    cohort_added = _remember_cohort(vp, centroids, matched)
+                          cohort=_cohort_vectors(vp) if single else [])
+    cohort_added = _remember_cohort(vp, centroids, matched) if single else 0
     names = {lab: name for lab, (name, _sim) in matched.items()}
     # 1초 미만 구간은 앞 화자를 이어받는다. 녹음 첫머리처럼 앞 화자가 없으면
     # 무조건 화자 1(0번)이 아니라 뒤에 나오는 첫 화자를 쓴다(v1.8.5).

@@ -156,7 +156,7 @@ DEFAULTS = {
         "enabled": True,             # 전사 뒤 화자 임베딩으로 화자 1·2 를 나눈다
         "method": "auto",            # auto | resemblyzer | mfcc
         "cluster_threshold": 0.50,   # 같은 녹음 안에서 같은 화자로 묶는 기준(CAM++ 실측)
-        "match_threshold": 0.68,     # 색인과 비교해 실제 이름을 붙이는 기준(클로드 검토 후 중심 단위 0.68)
+        "match_threshold": 0.60,     # 색인과 비교해 실제 이름을 붙이는 기준(2026-11-30 실측: 같은 사람 0.56~0.63)
         "harvest_every_sec": 600,    # 앱에서 붙인 이름으로 색인을 다시 학습하는 주기
     },
     "asr": {
