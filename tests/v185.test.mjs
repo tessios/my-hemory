@@ -74,6 +74,6 @@ test("앱: 화자 이름 시트가 제안 이름을 미리 채운다(U5 최소�
   assert.match(appSrc, /목소리 색인 제안/);
 });
 
-test("버전은 1.8.5", () => {
-  assert.equal(ver.version, "1.8.5");
+test("버전은 1.8.6", () => {
+  assert.equal(ver.version, "1.8.6");
 });

@@ -197,6 +197,19 @@ class TestV185Fixes(unittest.TestCase):
         self.assertEqual(out.size, 0, "주 방법이 실패하면 MFCC 로 섞지 않고 빈 벡터")
 
 
+class TestLearnTrim(unittest.TestCase):
+    def test_learn_drops_outlier_segments(self):
+        import hemory_pipeline as hp
+        import tempfile
+        import numpy as np
+        a = vec(1, dim=192)
+        # 같은 이름으로 지정된 20구간 중 19개는 같은 목소리, 1개는 전혀 다른 목소리(섞인 클러스터)
+        vecs = [vec(1, dim=192, noise=0.05) for _ in range(19)] + [vec(99, dim=192)]
+        m = hv.l2(np.mean(vecs, axis=0))
+        good = [v for v in vecs if hv.cosine(v, m) >= hv.MIN_LEARN_COS]
+        self.assertEqual(len(good), 19, "평균과 너무 다른 한 구간은 학습에서 빠진다")
+
+
 class FakeBe:
     def __init__(self):
         self.files = {}

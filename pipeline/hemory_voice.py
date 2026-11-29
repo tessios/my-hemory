@@ -68,6 +68,8 @@ MIN_CLUSTER_SHARE = 0.06     # 전체 문장의 6% 미만 & 3문장 미만인 �
 MIN_SPAN_SEC = 1.0           # 너무 짧은 문장은 임베딩이 불안정 → 클러스터링에서 제외
 MIN_LEARN_SEC = 2.0          # 학습(색인 갱신)에 쓰는 최소 구간
 MIN_LEARN_TOTAL_SEC = 10.0   # 기록 하나가 색인에 기여하려면 그 이름으로 이만큼은 말했어야 한다
+MIN_LEARN_COS = 0.30         # 한 이름의 구간들 중 그 이름 평균과 이보다 덜 닮은 구간은 뺀다
+                             #   (라벨 하나에 두 사람이 섞인 클러스터에 이름을 붙였을 때 오염 방지 — 클로드 검토)
 MAX_ASSIGNMENTS = 400
 
 
@@ -627,7 +629,15 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
         for name, vecs in per_name.items():
             if not name or sec_by_name.get(name, 0.0) < MIN_LEARN_TOTAL_SEC:   # 기록당 합계 10초
                 continue
-            upsert_sample(vp, name, base, vecs, sec_by_name.get(name, 0.0))
+            sec = sec_by_name.get(name, 0.0)
+            # 이름 하나의 구간 중 그 이름 평균과 너무 다른 구간은 뺀다(섞인 클러스터 오염 방지)
+            if len(vecs) >= 3:
+                m = l2(np.mean(vecs, axis=0))
+                good = [v for v in vecs if cosine(v, m) >= MIN_LEARN_COS]
+                if len(good) >= 2:
+                    sec = sec * len(good) / len(vecs)
+                    vecs = good
+            upsert_sample(vp, name, base, vecs, sec)
             learned_any = True
         # 이름을 바꾸거나 지운 기록의 옛 표본은 지운다 — 고친 이름이 색인에 실제로 반영되게(클로드 검토 B7)
         keep = set(per_name) | {norm_name(v) for v in (data.get("speaker_names") or {}).values() if v}
@@ -829,7 +839,7 @@ def main() -> int:
         people = (vp.get("people") or {})
         log(f"색인 방법={vp.get('method')} · 사람 {len(people)}명 · 갱신 {vp.get('updated_at')}")
         for name, rec in people.items():
-            log(f"  · {name}: 표본 {rec.get('n')}개 · 최근 {rec.get('updated_at')}")
+            log(f"  · {name}: 표본 {len(rec.get('samples') or {})}개 · 최근 {rec.get('updated_at')}")
     return 0
 
 
