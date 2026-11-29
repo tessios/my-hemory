@@ -904,7 +904,7 @@ def _keep_user_speakers(rec: dict, prev: dict | None) -> dict:
     if not prev:
         return rec
     for k in ("speaker_names", "speaker_names_updated_at", "segment_speakers",
-              "segment_speakers_updated_at", "speaker_assignments",
+              "segment_speaker_spans", "segment_speakers_updated_at", "speaker_assignments",
               "speaker_assignments_updated_at", "_voiceprint_learned_at"):
         if k in prev and k not in rec:
             rec[k] = prev[k]
