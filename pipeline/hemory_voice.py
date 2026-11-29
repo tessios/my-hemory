@@ -158,12 +158,32 @@ def mfcc_embedding(wav: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
     return l2(feat.astype(np.float32))
 
 
-class Embedder:
-    """resemblyzer(d-vector) 우선, 없으면 MFCC 폴백."""
+VOICE_MODEL_NAME = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+VOICE_MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                   "speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx")
 
-    def __init__(self, method: str | None = None):
+
+def default_model_dir() -> Path:
+    return Path(__file__).resolve().parent / "models"
+
+
+class Embedder:
+    """sherpa-onnx(CAM++ 화자 임베딩) 우선 → resemblyzer(d-vector) → MFCC 폴백.
+
+    모델은 프레임워크와 무관한 ONNX 라서 애플 실리콘·Python 3.14 에서도 그대로 돈다.
+    (torch/resemblyzer 는 3.14 휠이 없어 설치가 막힐 수 있다 — 2026-11-29 맥 실측.)
+    """
+
+    def __init__(self, method: str | None = None, model: str | None = None):
         self.method = method or "auto"
         self._enc = None
+        self._ext = None
+        self.model_path = Path(model) if model else default_model_dir() / VOICE_MODEL_NAME
+        if self.method in ("auto", "sherpa"):
+            if self._try_sherpa():
+                self.method = "sherpa"
+            elif self.method == "sherpa":
+                raise RuntimeError(f"sherpa-onnx 임베딩을 열지 못했습니다: {self.model_path}")
         if self.method in ("auto", "resemblyzer"):
             try:
                 from resemblyzer import VoiceEncoder  # type: ignore
@@ -174,6 +194,21 @@ class Embedder:
                     raise
                 self.method = "mfcc"
 
+    def _try_sherpa(self) -> bool:
+        if not self.model_path.exists():
+            return False
+        try:
+            import sherpa_onnx  # type: ignore
+            cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(self.model_path))
+            self._ext = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+            if not self._ext.is_ready:
+                self._ext = None
+                return False
+            return True
+        except Exception:
+            self._ext = None
+            return False
+
     @property
     def name(self) -> str:
         return self.method
@@ -181,6 +216,16 @@ class Embedder:
     def embed(self, wav: np.ndarray) -> np.ndarray:
         if wav.size < int(0.3 * SAMPLE_RATE):
             return np.zeros(0, dtype=np.float32)
+        if self._ext is not None:
+            try:
+                stream = self._ext.create_stream()
+                stream.accept_waveform(SAMPLE_RATE, np.asarray(wav, dtype=np.float32))
+                stream.input_finished()
+                v = np.asarray(self._ext.compute_embedding(stream), dtype=np.float32)
+                if v.size:
+                    return l2(v)
+            except Exception:
+                pass
         if self._enc is not None:
             try:
                 from resemblyzer import preprocess_wav  # type: ignore
@@ -461,6 +506,11 @@ def self_test() -> int:
     assert res["segments"][0]["speaker"] == res["segments"][1]["speaker"], res["segments"]
     assert res["segments"][0]["speaker"].startswith("화자"), "색인이 없으면 화자 N 으로만 나뉜다"
     print("voice self-test ok · method:", Embedder("mfcc").name)
+    try:
+        probe = Embedder("auto")
+        print("임베딩 방법:", probe.name, "· 모델:", getattr(probe, "model_path", "-"))
+    except Exception as e:  # noqa: BLE001
+        print("임베딩 준비 실패:", e)
     return 0
 
 
@@ -471,7 +521,8 @@ def main() -> int:
     ap.add_argument("--harvest", action="store_true", help="앱에서 붙인 이름으로 색인 갱신")
     ap.add_argument("--report", action="store_true", help="색인 현황 출력")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--method", default="auto", choices=["auto", "resemblyzer", "mfcc"])
+    ap.add_argument("--method", default="auto", choices=["auto", "sherpa", "resemblyzer", "mfcc"])
+    ap.add_argument("--model", default=None, help="화자 임베딩 ONNX 모델 경로(기본 pipeline/models/)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -481,7 +532,7 @@ def main() -> int:
 
     cfg = load_config(args.config)
     be = make_backend(cfg)
-    emb = Embedder(args.method)
+    emb = Embedder(args.method, args.model)
     vp = load_voiceprints(be, emb.name)
     if args.harvest:
         n = learn_from_assignments(be, cfg, emb, vp)
