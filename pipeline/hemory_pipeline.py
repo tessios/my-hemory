@@ -151,6 +151,14 @@ DEFAULTS = {
     "trash": "_trash",
     "state": "_state",
     "retention_days": 0,          # 0 = 자동 정리 안 함(사용자 지시)
+    # 목소리 색인(화자 자동 구분·이름) — 2026-11-29 추가
+    "voice": {
+        "enabled": True,             # 전사 뒤 화자 임베딩으로 화자 1·2 를 나눈다
+        "method": "auto",            # auto | resemblyzer | mfcc
+        "cluster_threshold": 0.72,   # 같은 녹음 안에서 같은 화자로 묶는 기준
+        "match_threshold": 0.78,     # 색인과 비교해 실제 이름을 붙이는 기준
+        "harvest_every_sec": 600,    # 앱에서 붙인 이름으로 색인을 다시 학습하는 주기
+    },
     "asr": {
         "engine": "auto",                   # auto | whisper | gemini
         "whisper_model": "medium",          # tiny/base/small/medium/large-v3/large-v3-turbo
@@ -875,6 +883,33 @@ def _tidy_duplicate(be, item: dict, cfg: dict, month) -> str:
         return f"정리 실패({e})"
 
 
+def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
+    """전사 세그먼트에 목소리 색인을 적용한다(segments 의 speaker 를 채운다). 반환: 로그 문구."""
+    import tempfile
+
+    from hemory_voice import Embedder, assign_speakers, load_voiceprints, load_wav
+
+    vcfg = cfg.get("voice") or {}
+    if not segs:
+        return ""
+    emb = Embedder(vcfg.get("method") or "auto")
+    suffix = Path(item.get("name", "a.m4a")).suffix or ".m4a"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as fh:
+        fh.write(data)
+        fh.flush()
+        wav = load_wav(fh.name)
+    be = make_backend(cfg)
+    vp = load_voiceprints(be, emb.name)
+    res = assign_speakers(segs, wav, emb, vp,
+                          threshold=float(vcfg.get("match_threshold", 0.78)))
+    for i, s in enumerate(res["segments"]):
+        if i < len(segs):
+            segs[i]["speaker"] = s.get("speaker", "")
+    names = res.get("matched") or {}
+    auto_named = ", ".join(f"{lab}→{nm}" for lab, nm in names.items())
+    return f"{emb.name} · 클러스터 {len(res.get('clusters') or {})}개" + (f" · 이름 자동 {auto_named}" if auto_named else "")
+
+
 def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = False) -> str | None:
     name = item["name"]
     started = parse_stamp(item["base"]) or item["created"].astimezone()
@@ -920,6 +955,19 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
         except Exception as e:
             log(f"  · 문장이 없습니다. 건너뜀 (이동 실패: {e})")
         return None
+
+    # ── 목소리 색인으로 화자 나누기·이름 붙이기 (2026-11-29)
+    #   색인에 등록된 목소리와 닮으면 실제 이름을, 아니면 화자 1·2… 로 나눈다.
+    #   이미 ASR 이 화자를 붙였으면(예: Gemini) 그대로 둔다.
+    voice_info = ""
+    try:
+        vcfg = (cfg.get("voice") or {})
+        if vcfg.get("enabled", True) and not any(s.get("speaker") for s in segs):
+            voice_info = _apply_voice(segs, data, item, cfg)
+            if voice_info:
+                log(f"  · 목소리: {voice_info}")
+    except Exception as e:  # noqa: BLE001
+        log(f"  ! 목소리 분석 건너뜀: {e}")
 
     segs, diar = diarize(segs, data, item, cfg)
     log(f"  · 화자: {diar}, 문장 {len(segs)}개")
@@ -1315,6 +1363,21 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
             st = read_status()
             log(f"대기 중 · {cycles}회 확인 · 누적 처리 {total_done}건 · 마지막 성공 {st.get('last_success_at', '-')}")
             last_beat = now
+        # 앱에서 붙인 화자 이름(speaker_assignments)으로 목소리 색인을 다시 학습한다(기본 10분)
+        try:
+            vcfg = cfg.get("voice") or {}
+            v_every = float(vcfg.get("harvest_every_sec", 600) or 600)
+            if vcfg.get("enabled", True) and now - last_voice >= v_every:
+                last_voice = now
+                from hemory_voice import Embedder, learn_from_assignments, load_voiceprints
+                emb = Embedder(vcfg.get("method") or "auto")
+                be3 = make_backend(cfg)
+                vp3 = load_voiceprints(be3, emb.name)
+                n3 = learn_from_assignments(be3, cfg, emb, vp3)
+                if n3:
+                    log(f"· 목소리 색인 학습 {n3}건 · 사람 {len(vp3.get('people') or {})}명")
+        except Exception as e:  # noqa: BLE001
+            log(f"  ! 목소리 색인 학습 건너뜀: {e}")
         # Gemini 장애로 요약만 빈 기록을 스스로 다시 채운다(오늘 것만·한 번에 5건)
         if now - last_resum >= RESUMMARIZE_INTERVAL_SEC:
             last_resum = time.time()
@@ -1352,6 +1415,7 @@ def main() -> None:
     ap.add_argument("--until", default=None, help="다시 요약 대상 종료일 YYYY-MM-DD")
     ap.add_argument("--diarize", action="store_true", help="다시 요약할 때 화자도 다시 추정")
     ap.add_argument("--self-test", action="store_true", help="엔진 없이 파이프라인 로직만 검사")
+    ap.add_argument("--harvest-voice", action="store_true", help="앱에서 붙인 화자 이름으로 목소리 색인 갱신")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -1366,6 +1430,16 @@ def main() -> None:
 
     if args.self_test:
         self_test(cfg)
+        return
+
+    if args.harvest_voice:
+        from hemory_voice import Embedder, learn_from_assignments, load_voiceprints
+        vcfg = cfg.get("voice") or {}
+        emb = Embedder(vcfg.get("method") or "auto")
+        be = make_backend(cfg)
+        vp = load_voiceprints(be, emb.name)
+        n = learn_from_assignments(be, cfg, emb, vp, limit=args.limit or 12)
+        log(f"목소리 색인 갱신 {n}건 · 사람 {len(vp.get('people') or {})}명 · 방법 {emb.name}")
         return
 
     if args.resummarize:

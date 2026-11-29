@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""
+Hemory 개인용 — 목소리 색인(voiceprint)으로 화자 자동 구분·이름 붙이기
+====================================================================
+
+David님 지시(2026-11-29): "화자를 지정하면 비슷한 목소리는 색인돼서 다음부터 자동으로 들어가야지"
+
+하는 일
+  1) 전사 직후: faster-whisper 세그먼트마다 오디오 구간의 화자 임베딩을 뽑아 **클러스터링**한다.
+     → '화자 미확인' 대신 `화자 1`, `화자 2` … 로 자동 구분.
+  2) 목소리 색인(`voiceprints.json`)과 코사인 유사도로 비교해, 임계값 이상이면
+     **실제 이름(김윤찬·서진 등)을 자동으로 붙인다.**
+  3) 앱에서 이름을 붙인 기록의 `speaker_assignments`(이름 + start~end 구간)를 읽어
+     그 구간의 임베딩으로 색인을 **갱신**한다(이름을 한 문장만 붙여도 학습된다).
+
+임베딩 방법
+  · 기본 `resemblyzer` — d-vector 계열(256차원). pip install resemblyzer (torch 포함, 1회 설치).
+  · 없으면 `mfcc` 폴백 — 의존성 없이 numpy 만으로 만든 저차원 음색 특징.
+    폴백은 **같은 녹음 안의 구분(클러스터링)** 에만 쓰고, 다른 녹음과의 이름 매칭에는 쓰지 않는다
+    (방법이 다르면 벡터 공간이 달라 비교가 무의미하다).
+  · 색인 파일에는 `method` 를 함께 저장하고, 같은 method 의 색인끼리만 비교한다.
+
+색인 파일
+  `<루트>/_state/voiceprints.json`
+  {
+    "method": "resemblyzer",
+    "updated_at": "...",
+    "people": {
+      "김윤찬": {"vec": [0.1, ...], "n": 37, "updated_at": "…", "sources": ["20261126-1143_work_…"]}
+    }
+  }
+
+손으로 돌려 보기
+  python3 hemory_voice.py --config ~/.config/hemory/config.json --harvest   # 앱 지정으로 색인 갱신
+  python3 hemory_voice.py --self-test                                       # numpy 만으로 로직 검사
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+VOICEPRINT_FILE = "voiceprints.json"
+
+# ── 이름 매칭 기본값 ────────────────────────────────────────────────
+#   같은 사람의 다른 녹음 임베딩은 보통 0.75~0.9, 다른 사람은 0.2~0.5 로 갈린다.
+#   잘못 붙는 것보다 안 붙는 편이 낫다(사용자가 앱에서 고칠 수 있으므로) → 보수적으로.
+MATCH_THRESHOLD = 0.78
+MATCH_MARGIN = 0.04          # 1등과 2등의 차이가 이보다 작으면 붙이지 않는다
+CLUSTER_THRESHOLD = 0.72     # 같은 녹음 안에서 같은 화자로 묶는 기준
+MIN_SPAN_SEC = 1.0           # 너무 짧은 문장은 임베딩이 불안정 → 클러스터링에서 제외
+MAX_ASSIGNMENTS = 400
+
+
+# ── 오디오 읽기/구간 자르기 ────────────────────────────────────────
+def load_wav(path: str | Path, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """오디오 파일 → 16kHz mono float32. PyAV(faster-whisper 의존성) 우선, 없으면 librosa."""
+    try:
+        import av  # type: ignore
+        with av.open(str(path)) as container:
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                return np.zeros(0, dtype=np.float32)
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
+            chunks = []
+            for frame in container.decode(stream):
+                for out in resampler.resample(frame):
+                    chunks.append(np.asarray(out.to_ndarray(), dtype=np.float32).reshape(-1))
+            for out in resampler.resample(None):
+                chunks.append(np.asarray(out.to_ndarray(), dtype=np.float32).reshape(-1))
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+    except Exception:
+        pass
+    try:
+        import librosa  # type: ignore
+        wav, _ = librosa.load(str(path), sr=sr, mono=True)
+        return np.asarray(wav, dtype=np.float32)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"오디오를 읽지 못했습니다: {path} ({e})") from e
+
+
+def slice_span(wav: np.ndarray, start: float, end: float | None, sr: int = SAMPLE_RATE) -> np.ndarray:
+    a = max(0, int(float(start or 0) * sr))
+    b = int(float(end) * sr) if end is not None else min(len(wav), a + 10 * sr)
+    b = min(len(wav), max(a + int(0.2 * sr), b))
+    return wav[a:b]
+
+
+# ── 임베딩 ────────────────────────────────────────────────────────
+def l2(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-9 else v
+
+
+def cosine(a, b) -> float:
+    a = np.asarray(a, dtype=np.float32)
+    b = np.asarray(b, dtype=np.float32)
+    if a.size == 0 or b.size == 0 or a.size != b.size:
+        return -1.0
+    d = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.dot(a, b) / d) if d > 1e-9 else -1.0
+
+
+def _mel_filterbank(n_mels=40, n_fft=512, sr=SAMPLE_RATE) -> np.ndarray:
+    def hz2mel(f):
+        return 2595.0 * math.log10(1.0 + f / 700.0)
+
+    def mel2hz(m):
+        return 700.0 * (10 ** (m / 2595.0) - 1.0)
+
+    mels = np.linspace(hz2mel(50), hz2mel(sr / 2), n_mels + 2)
+    hz = np.array([mel2hz(m) for m in mels])
+    bins = np.floor((n_fft + 1) * hz / sr).astype(int)
+    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+    for i in range(n_mels):
+        l, c, r = bins[i], bins[i + 1], bins[i + 2]
+        if c == l:
+            c = l + 1
+        if r == c:
+            r = c + 1
+        for k in range(l, min(c, fb.shape[1])):
+            fb[i, k] = (k - l) / max(1, c - l)
+        for k in range(c, min(r, fb.shape[1])):
+            fb[i, k] = (r - k) / max(1, r - c)
+    return fb
+
+
+_FB = None
+
+
+def mfcc_embedding(wav: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """의존성 없는 폴백 — MFCC 평균/표준편차(40차원). numpy 만 쓴다."""
+    global _FB
+    if wav.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    if _FB is None:
+        _FB = _mel_filterbank()
+    n_fft, hop = 512, 160
+    if wav.size < n_fft:
+        wav = np.pad(wav, (0, n_fft - wav.size))
+    frames = 1 + (wav.size - n_fft) // hop
+    frames = min(frames, 4000)                       # 긴 구간은 앞부분만(계산량 제한)
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    win = np.hamming(n_fft).astype(np.float32)
+    spec = np.abs(np.fft.rfft(wav[idx] * win, n=n_fft)) ** 2
+    mel = np.log(np.maximum(spec @ _FB.T, 1e-10))
+    # DCT-II (직접)
+    n = mel.shape[1]
+    k = np.arange(20)[:, None]
+    dct = np.cos(np.pi * k * (2 * np.arange(n)[None, :] + 1) / (2 * n)) * math.sqrt(2.0 / n)
+    ceps = mel @ dct.T
+    feat = np.concatenate([ceps.mean(axis=0), ceps.std(axis=0)])
+    return l2(feat.astype(np.float32))
+
+
+class Embedder:
+    """resemblyzer(d-vector) 우선, 없으면 MFCC 폴백."""
+
+    def __init__(self, method: str | None = None):
+        self.method = method or "auto"
+        self._enc = None
+        if self.method in ("auto", "resemblyzer"):
+            try:
+                from resemblyzer import VoiceEncoder  # type: ignore
+                self._enc = VoiceEncoder("cpu")
+                self.method = "resemblyzer"
+            except Exception:
+                if self.method == "resemblyzer":
+                    raise
+                self.method = "mfcc"
+
+    @property
+    def name(self) -> str:
+        return self.method
+
+    def embed(self, wav: np.ndarray) -> np.ndarray:
+        if wav.size < int(0.3 * SAMPLE_RATE):
+            return np.zeros(0, dtype=np.float32)
+        if self._enc is not None:
+            try:
+                from resemblyzer import preprocess_wav  # type: ignore
+                w = preprocess_wav(wav, source_sr=SAMPLE_RATE)
+                v = np.asarray(self._enc.embed_utterance(w), dtype=np.float32)
+                return l2(v)
+            except Exception:
+                pass                                  # 실패하면 폴백
+        return mfcc_embedding(wav)
+
+
+# ── 클러스터링 (같은 녹음 안에서 화자 나누기) ────────────────────────
+def cluster_embeddings(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD) -> list[int]:
+    """그리디 중심 클러스터링 — 반환: 각 벡터의 클러스터 번호(0부터, 등장 순).
+
+    짧은 문장(빈 벡터)은 -1 을 돌려주고, 부르는 쪽이 '앞 문장 화자' 또는 '미확인'으로 처리한다.
+    """
+    labels: list[int] = []
+    centroids: list[np.ndarray] = []
+    counts: list[int] = []
+    for v in vectors:
+        if v is None or np.size(v) == 0:
+            labels.append(-1)
+            continue
+        best, best_sim = -1, -1.0
+        for i, c in enumerate(centroids):
+            sim = cosine(v, c)
+            if sim > best_sim:
+                best, best_sim = i, sim
+        if best >= 0 and best_sim >= threshold:
+            counts[best] += 1
+            centroids[best] = l2((centroids[best] * (counts[best] - 1) + v) / counts[best])
+            labels.append(best)
+        else:
+            centroids.append(l2(np.asarray(v, dtype=np.float32)))
+            counts.append(1)
+            labels.append(len(centroids) - 1)
+    return labels
+
+
+def cluster_centroids(vectors: list[np.ndarray], labels: list[int]) -> dict[int, np.ndarray]:
+    out: dict[int, list[np.ndarray]] = {}
+    for v, lab in zip(vectors, labels):
+        if lab < 0 or np.size(v) == 0:
+            continue
+        out.setdefault(lab, []).append(np.asarray(v, dtype=np.float32))
+    return {k: l2(np.mean(vs, axis=0)) for k, vs in out.items()}
+
+
+# ── 목소리 색인 ──────────────────────────────────────────────────
+def empty_voiceprints(method: str) -> dict:
+    return {"schema": "hemory.voiceprints.v1", "method": method, "updated_at": None, "people": {}}
+
+
+def update_voiceprint(vp: dict, name: str, vecs: list[np.ndarray], sources: list[str] | None = None,
+                      alpha: float = 0.35) -> dict:
+    """이름 하나의 색인을 갱신 — 기존 벡터와 새 벡터를 가중 평균(새 것 35%)."""
+    name = str(name or "").strip()
+    if not name or not vecs:
+        return vp
+    good = [np.asarray(v, dtype=np.float32) for v in vecs if v is not None and np.size(v)]
+    if not good:
+        return vp
+    new = l2(np.mean(good, axis=0))
+    people = vp.setdefault("people", {})
+    cur = people.get(name)
+    if cur and cur.get("vec") and len(cur["vec"]) == len(new):
+        old = np.asarray(cur["vec"], dtype=np.float32)
+        merged = l2(old * (1 - alpha) + new * alpha)
+        n = int(cur.get("n", 1)) + len(good)
+    else:
+        merged, n = new, len(good)
+    src = list(dict.fromkeys((cur or {}).get("sources", []) + list(sources or [])))[-12:]
+    people[name] = {"vec": [round(float(x), 6) for x in merged], "n": n,
+                    "updated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "sources": src}
+    vp["updated_at"] = people[name]["updated_at"]
+    return vp
+
+
+def match_names(centroids: dict[int, np.ndarray], vp: dict, threshold: float = MATCH_THRESHOLD,
+                margin: float = MATCH_MARGIN) -> dict[int, tuple[str, float]]:
+    """클러스터 중심 → (이름, 유사도). 임계값·여유를 못 넘으면 넣지 않는다."""
+    out: dict[int, tuple[str, float]] = {}
+    people = (vp or {}).get("people") or {}
+    if not people:
+        return out
+    for lab, c in centroids.items():
+        scored = []
+        for name, rec in people.items():
+            vec = rec.get("vec") or []
+            if len(vec) != len(c):
+                continue
+            scored.append((cosine(c, vec), name))
+        if not scored:
+            continue
+        scored.sort(reverse=True)
+        best_sim, best_name = scored[0]
+        second = scored[1][0] if len(scored) > 1 else -1.0
+        if best_sim >= threshold and (best_sim - second) >= margin:
+            out[lab] = (best_name, round(best_sim, 4))
+    return out
+
+
+def label_for_cluster(cluster: int) -> str:
+    return f"화자 {cluster + 1}"
+
+
+# ── 색인 저장/불러오기 (백엔드 공통) ───────────────────────────────
+def _state_folder(be):
+    return be.folder("_state")
+
+
+def load_voiceprints(be, method: str) -> dict:
+    folder = _state_folder(be)
+    try:
+        for item in be.list_json(folder):
+            if item.get("name") == VOICEPRINT_FILE:
+                vp = json.loads(be.read_bytes(item).decode("utf-8"))
+                if vp.get("method") and vp["method"] != method:
+                    vp = empty_voiceprints(method)      # 방법이 바뀌면 비교 불가 → 새로 시작
+                return vp
+    except Exception:
+        pass
+    return empty_voiceprints(method)
+
+
+def save_voiceprints(be, vp: dict) -> None:
+    folder = _state_folder(be)
+    try:
+        be.write_json(folder, VOICEPRINT_FILE, vp)
+    except Exception:
+        pass
+
+
+# ── 앱 지정(speaker_assignments)으로 색인 학습 ────────────────────
+def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: int = 12) -> int:
+    """최근 JSON 들의 speaker_assignments 를 읽어 목소리 색인을 갱신한다. 반환: 학습한 기록 수."""
+    from hemory_pipeline import list_month_folders, log   # 순환 import 회피
+
+    pairs = []                                   # (folder, json_item)
+    try:
+        for folder, _name in list_month_folders(be):
+            for item in be.list_json(folder):
+                pairs.append((folder, item))
+    except Exception as e:  # noqa: BLE001
+        log(f"  ! 색인 학습 폴더 확인 실패: {e}")
+        return 0
+    pairs.sort(key=lambda x: x[1].get("modifiedTime", ""), reverse=True)
+    audios: dict[str, list] = {}
+    learned = 0
+    for folder, item in pairs[: max(limit * 4, 40)]:
+        if learned >= limit:
+            break
+        try:
+            data = json.loads(be.read_bytes(item).decode("utf-8"))
+        except Exception:
+            continue
+        assigns = data.get("speaker_assignments") or []
+        if not assigns:
+            continue
+        updated = str(data.get("speaker_assignments_updated_at") or "")
+        if data.get("_voiceprint_learned_at") and updated and data["_voiceprint_learned_at"] >= updated:
+            continue
+        base = item.get("name", "").rsplit(".", 1)[0]
+        if folder not in audios:
+            try:
+                audios[folder] = be.list_audio(folder)
+            except Exception:
+                audios[folder] = []
+        audio = next((a for a in audios[folder] if a.get("name", "").rsplit(".", 1)[0] == base), None)
+        if not audio:
+            continue
+        try:
+            wav = load_wav_bytes(be, audio)
+        except Exception:
+            continue
+        per_name: dict[str, list[np.ndarray]] = {}
+        for a in assigns[:MAX_ASSIGNMENTS]:
+            try:
+                span = slice_span(wav, a.get("start", 0), a.get("end"))
+            except Exception:
+                continue
+            if span.size < MIN_SPAN_SEC * SAMPLE_RATE:
+                continue
+            vec = embedder.embed(span)
+            if vec.size:
+                per_name.setdefault(str(a.get("name") or "").strip(), []).append(vec)
+        if not per_name:
+            continue
+        for name, vecs in per_name.items():
+            update_voiceprint(vp, name, vecs, [base])
+        learned += 1
+        data["_voiceprint_learned_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        try:
+            be.write_json(folder, item["name"], data)      # 같은 파일 갱신(학습 표시만 추가)
+        except Exception:
+            pass
+    if learned:
+        save_voiceprints(be, vp)
+        log(f"  · 목소리 색인 갱신 {learned}건 · 사람 {(vp.get('people') or {}) and len(vp['people'])}명")
+    return learned
+
+
+def load_wav_bytes(be, item: dict) -> np.ndarray:
+    import io
+    import tempfile
+
+    data = be.read_bytes(item)
+    with tempfile.NamedTemporaryFile(suffix=Path(item.get("name", "a.m4a")).suffix, delete=True) as fh:
+        fh.write(data)
+        fh.flush()
+        return load_wav(fh.name)
+
+
+# ── 전사 결과에 화자 자동 배정 ────────────────────────────────────
+def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: dict,
+                    threshold: float = MATCH_THRESHOLD) -> dict:
+    """세그먼트 목록 → {speakers, speaker_names, segments(speaker 채움), clusters, matched}"""
+    vecs, idxs = [], []
+    for i, s in enumerate(segs):
+        try:
+            span = slice_span(wav, s.get("start", 0), s.get("end"))
+        except Exception:
+            span = np.zeros(0, dtype=np.float32)
+        if span.size < MIN_SPAN_SEC * SAMPLE_RATE:
+            vecs.append(np.zeros(0, dtype=np.float32))
+            idxs.append(i)
+            continue
+        vecs.append(embedder.embed(span))
+        idxs.append(i)
+    labels = cluster_embeddings(vecs)
+    centroids = cluster_centroids(vecs, labels)
+    matched = match_names(centroids, vp, threshold=threshold)
+    names = {lab: name for lab, (name, _sim) in matched.items()}
+    out_segs = []
+    last_lab = None
+    for (i, lab) in zip(idxs, labels):
+        if lab < 0:
+            lab = last_lab if last_lab is not None else 0     # 짧은 문장은 앞 화자로
+        last_lab = lab
+        s = dict(segs[i])
+        s["speaker"] = names.get(lab) or label_for_cluster(lab)
+        out_segs.append(s)
+    speaker_list: list[str] = []
+    for s in out_segs:
+        if s["speaker"] and s["speaker"] not in speaker_list:
+            speaker_list.append(s["speaker"])
+    speaker_names = {label_for_cluster(lab): nm for lab, nm in names.items()}
+    return {
+        "segments": out_segs,
+        "speakers": speaker_list,
+        "speaker_names": speaker_names,
+        "clusters": {str(k): len([1 for l in labels if l == k]) for k in centroids},
+        "matched": {label_for_cluster(k): v[0] for k, v in matched.items()},
+        "method": embedder.name,
+    }
+
+
+# ── 자체 검사(모델 없이) ─────────────────────────────────────────
+def self_test() -> int:
+    rng = np.random.default_rng(7)
+    a = l2(rng.normal(size=16).astype(np.float32))
+    b = l2(a + rng.normal(scale=0.15, size=16).astype(np.float32))   # 같은 목소리(잡음)
+    c = l2(rng.normal(size=16).astype(np.float32))                    # 다른 목소리
+    assert cosine(a, b) > cosine(a, c), "같은 목소리 유사도가 더 높아야 한다"
+    labels = cluster_embeddings([a, b, c], threshold=0.6)
+    assert labels[0] == labels[1] != labels[2], f"클러스터링 실패: {labels}"
+    vp = empty_voiceprints("test")
+    update_voiceprint(vp, "김윤찬", [a, b])
+    m = match_names({0: a, 1: c}, vp, threshold=0.9)
+    assert 0 in m and m[0][0] == "김윤찬", f"이름 매칭 실패: {m}"
+    assert 1 not in m, "다른 목소리에 이름이 붙으면 안 된다"
+    # 짧은 문장은 앞 문장 화자를 이어 받는다
+    segs = [{"i": 0, "start": 0, "end": 2, "text": "a"}, {"i": 1, "start": 2, "end": 2.3, "text": "b"}]
+    wav = np.concatenate([np.ones(SAMPLE_RATE * 2, dtype=np.float32) * 0.1, np.zeros(int(0.3 * SAMPLE_RATE), dtype=np.float32)])
+    res = assign_speakers(segs, wav, Embedder("mfcc"), empty_voiceprints("mfcc"))
+    assert res["segments"][0]["speaker"] == res["segments"][1]["speaker"], res["segments"]
+    assert res["segments"][0]["speaker"].startswith("화자"), "색인이 없으면 화자 N 으로만 나뉜다"
+    print("voice self-test ok · method:", Embedder("mfcc").name)
+    return 0
+
+
+def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Hemory 목소리 색인(voiceprint) 도구")
+    ap.add_argument("--config", type=Path, default=None)
+    ap.add_argument("--harvest", action="store_true", help="앱에서 붙인 이름으로 색인 갱신")
+    ap.add_argument("--report", action="store_true", help="색인 현황 출력")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--method", default="auto", choices=["auto", "resemblyzer", "mfcc"])
+    args = ap.parse_args()
+
+    if args.self_test:
+        return self_test()
+
+    from hemory_pipeline import load_config, log, make_backend  # 지연 import
+
+    cfg = load_config(args.config)
+    be = make_backend(cfg)
+    emb = Embedder(args.method)
+    vp = load_voiceprints(be, emb.name)
+    if args.harvest:
+        n = learn_from_assignments(be, cfg, emb, vp)
+        log(f"목소리 색인 갱신: {n}건 · 사람 {len(vp.get('people') or {})}명 · 방법 {emb.name}")
+    if args.report:
+        people = (vp.get("people") or {})
+        log(f"색인 방법={vp.get('method')} · 사람 {len(people)}명 · 갱신 {vp.get('updated_at')}")
+        for name, rec in people.items():
+            log(f"  · {name}: 표본 {rec.get('n')}개 · 최근 {rec.get('updated_at')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

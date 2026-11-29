@@ -14,6 +14,7 @@ import {
   scheduleSlotOf, mutedAutoSlot, nextAutoAction,
   approxSecFromBytes, openPartGroups, matchedRecordForGroup,
   speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
+  setSegmentSpeaker, segmentNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue } from "./lifecycle.js";
@@ -1607,21 +1608,27 @@ function stripExt(name = "") { return name.replace(/\.[a-z0-9]+$/i, ""); }
 /* 화자 이름 표 — Drive JSON 의 speaker_names 를 기준으로 하고,
    기기에 저장한 값(local)은 '더 최신'일 때만 쓴다. 무조건 로컬을 우선하면 다른 기기에서
    고친 이름이 영원히 가려진다(Claude 검토 반영). */
-function recordSpeakerNames(data, base) {
-  const remote = data && typeof data.speaker_names === "object" && data.speaker_names ? data.speaker_names : null;
-  const remoteAt = String((data && data.speaker_names_updated_at) || "");
+function recordSpeakerMeta(data, base) {
+  const remoteNames = data && typeof data.speaker_names === "object" && data.speaker_names ? data.speaker_names : {};
+  const remoteSegs = data && typeof data.segment_speakers === "object" && data.segment_speakers ? data.segment_speakers : {};
+  const remoteAt = String((data && (data.speaker_names_updated_at || data.segment_speakers_updated_at)) || "");
   const raw = base ? S.spkNames?.[base] : null;
   const local = raw && typeof raw === "object" ? (raw.names || raw) : null;   // 구형(평면) 호환
   const localAt = raw && raw.names ? String(raw.updated_at || "") : "";
-  if (local && (!remote || localAt >= remoteAt)) return { ...local };
+  if (local && (!remoteAt || localAt >= remoteAt)) {
+    return { names: { ...(local || {}) }, segments: { ...((raw && raw.segments) || {}) }, updatedAt: localAt };
+  }
   /* Drive 가 우리가 쓴 이름을 이미 갖고 있으면 기기 오버라이드는 할 일이 끝났다.
      (PATCH 직후 바로 지우면 동기화 경합에서 이름이 되돌아가 보였다 — 클로드 검토) */
   if (local && remoteAt && remoteAt >= localAt) {
     delete S.spkNames[base];
     store.speakerNamesSet(S.spkNames).catch(() => {});
   }
-  return { ...(remote || {}) };
+  return { names: { ...(remoteNames || {}) }, segments: { ...(remoteSegs || {}) }, updatedAt: remoteAt };
 }
+
+/* 이름만 필요한 곳 호환 */
+function recordSpeakerNames(data, base) { return recordSpeakerMeta(data, base).names; }
 
 /* 요약·액션 문장 속 "화자 1" 을 붙인 이름으로 바꿔 보여 준다("화자 10" 은 건드리지 않음) */
 function spkText(rec, text) {
@@ -1631,8 +1638,9 @@ function spkText(rec, text) {
 }
 
 /* 레코드에 이름 표를 적용해 화면용 값(표시 이름·화자 목록)을 다시 만든다. */
-function applyNamesToRecord(rec, names) {
-  const mapped = applySpeakerNames(rec.segments || [], names || {});
+function applyNamesToRecord(rec, names, segMap = null) {
+  const segs = segMap == null ? (rec.segmentSpeakers || {}) : segMap;
+  const mapped = applySpeakerNames(rec.segments || [], names || {}, segs);
   rec.segments = mapped.segments;
   const list = [];
   for (const sp of rec.speakerLabels || []) {
@@ -1642,6 +1650,7 @@ function applyNamesToRecord(rec, names) {
   for (const n of mapped.speakers) if (!list.includes(n)) list.push(n);
   rec.speakers = list;
   rec.speakerNames = { ...(names || {}) };
+  rec.segmentSpeakers = { ...(segs || {}) };
   rec.speakerLabels = speakerRows(mapped.segments, (rec.speakerLabels || []).map((r) => r.label), names || {});
   return rec;
 }
@@ -1664,7 +1673,8 @@ function normalizeRecord(data, fileMeta, audioMeta) {
   const dur = data.duration_sec || (segs.length ? Math.max(...segs.map((s) => s.end || s.start)) : 0);
   const m = (fileMeta.name || "").match(/^(\d{8})-(\d{4})_([a-z]+)_/i);
 
-  const names = recordSpeakerNames(data, fileMeta.base);
+  const spkMeta = recordSpeakerMeta(data, fileMeta.base);
+  const names = spkMeta.names;
   const labels = speakerRows(segs, data.speakers || [], names);
 
   const rec = {
@@ -1680,6 +1690,8 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     segments: segs,
     speakerLabels: labels,
     speakerNames: names,
+    segmentSpeakers: spkMeta.segments,
+    speakerMetaAt: spkMeta.updatedAt,
     source: data.source || "mac",
     language: data.language || "ko",
     fileId: fileMeta.id,
@@ -1691,7 +1703,7 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     folderName: fileMeta.folderName,
     engine: data.engine || null,
   };
-  return applyNamesToRecord(rec, names);
+  return applyNamesToRecord(rec, names, spkMeta.segments);
 }
 
 function pendingRecord(fileMeta, base) {
@@ -2343,7 +2355,7 @@ function openDetail(rec, opts = {}) {
     const trHTML = blocks.map((b) => `${b.label ? `<div class="tr-head">${esc(b.label)}</div>` : ""}${
       b.segments.map((s) => `<button class="tr" data-t="${s.start}" data-i="${s.i}">
         <span class="tr-t">${fmtClock(s.start)}</span>
-        <span class="tr-body">${s.speaker ? `<span class="tr-sp">${esc(s.speaker)}</span>` : ""}${esc(s.text)}</span>
+        <span class="tr-body"><span class="tr-sp tr-spk${s.speaker ? "" : " empty"}${s.speakerPinned ? " pin" : ""}" role="button" tabindex="0" data-spk="${esc(s.i)}" data-label="${esc(s.speakerLabel || "")}" data-line="${esc(s.start)}" title="이 문장의 화자 지정">${esc(s.speaker || "+ 화자")}</span>${esc(s.text)}</span>
       </button>`).join("")}`).join("");
     bodyHTML += `<section class="detail-sec" style="padding-bottom:4px"><h3>전사 ${rec.segments.length}문장${long ? " · 30분 단위" : ""}</h3><div class="tr-hint">문장을 누르면 그 지점부터 재생됩니다.</div></section>
       <div class="transcript" id="transcript">${trHTML}</div>`;
@@ -2393,6 +2405,18 @@ function openDetail(rec, opts = {}) {
 
   /* 화자 이름 편집 — 라벨(또는 '화자 미확인') 하나를 골라 이름을 붙인다 */
   $$(".spk-row", sheet).forEach((b) => b.addEventListener("click", () => openSpeakerNameSheet(rec, b.dataset.label || "")));
+  /* 전사 문장의 화자 배지를 탭하면 그 문장만 지정/변경 (다자 대화를 문장마다 나눌 때) */
+  $$(".tr-spk", sheet).forEach((el) => {
+    const open = (e) => {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      openSpeakerNameSheet(rec, el.dataset.label || "", {
+        segIndex: Number(el.dataset.spk),
+        segStart: Number.isFinite(Number(el.dataset.line)) ? Number(el.dataset.line) : null,
+      });
+    };
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") open(e); });
+  });
 
   if (rec.status === "pending" && $("#btn-quick-transcribe")) {
     $("#btn-quick-transcribe").addEventListener("click", async (e) => {
@@ -2417,32 +2441,52 @@ function openDetail(rec, opts = {}) {
 /* ── 화자 이름 지정 (v1.8) ─────────────────────────────────
    전사 JSON 의 라벨(화자 1·화자 2·빈 값)은 그대로 두고, 라벨→이름 표만 따로 저장한다.
    그래야 이름을 다시 바꿀 수 있고, 다른 기기·드라이브 JSON 에서도 같은 이름이 보인다. */
-function openSpeakerNameSheet(rec, label) {
+/* 화자 이름 시트 — 두 가지 모드
+   ① 라벨 모드(segIndex 없음): '화자 1' 전체, 또는 '화자 미확인' 전체를 한 사람으로
+   ② 문장 모드(segIndex 있음): 그 문장만 지정(다자 대화를 문장마다 나눠 붙일 때) */
+function openSpeakerNameSheet(rec, label, { segIndex = null, segStart = null } = {}) {
+  const perSeg = segIndex != null;
   const key = label || UNKNOWN_SPEAKER;
-  const cur = (rec.speakerNames || {})[key] || "";
-  const people = [...new Set(speakerIndex().map((p) => p.name))].filter((n) => n && n !== cur).slice(0, 12);
+  const cur = perSeg
+    ? ((rec.segmentSpeakers || {})[String(segIndex)] || "")
+    : ((rec.speakerNames || {})[key] || "");
   const count = (rec.speakerLabels || []).find((r) => (r.label || "") === label)?.count || 0;
+  const seg = (rec.segments || []).find((x) => String(x.i) === String(segIndex));
+  const segText = seg ? String(seg.text || "").slice(0, 40) : "";
+  const inRecord = [...new Set((rec.segments || []).map((x) => x.speaker).filter((n) => n && !/^화자\s*\d*$/.test(n)))];
+  const people = [...new Set([...inRecord, ...speakerIndex().map((p) => p.name)])].filter((n) => n && n !== cur).slice(0, 16);
+  const labels = (rec.speakerLabels || []).map((r) => r.label).filter(Boolean);
+  const head = perSeg
+    ? `<span>${segStart != null ? fmtClock(segStart) + " · " : ""}${esc(segText)}${segText.length >= 40 ? "…" : ""}</span>`
+    : `<span>${esc(label || "화자 미확인")}${count ? ` · 문장 ${count}개` : ""}</span><span style="margin-left:auto">${label ? "이 화자 전체" : "이 녹음 전체를 한 사람으로"}</span>`;
   const sheet = openSheet({
-    title: "화자 이름",
-    sub: `<span>${esc(label || "화자 미확인")}${count ? ` · 문장 ${count}개` : ""}</span><span style="margin-left:auto">${label ? "이 라벨에 붙일 이름" : "이 녹음 전체를 한 사람으로"}</span>`,
-    body: `<div class="field"><label>이름</label>
+    title: perSeg ? "이 문장의 화자" : "화자 이름",
+    sub: head,
+    body: `${perSeg ? `<div class="spk-mode">문장 하나만 바꿉니다 · 다른 문장은 그대로</div>` : ""}
+      ${perSeg && labels.length ? `<p class="note" style="margin:2px 0 6px">이 녹음의 화자</p><div class="chips" id="spk-labels" style="padding:0;flex-wrap:wrap">${labels.map((l) => `<button class="chip" data-l="${esc(l)}">${esc(speakerNameOf(l, rec.speakerNames || {}) || l)}</button>`).join("")}</div>` : ""}
+      <div class="field" style="margin-top:${perSeg && labels.length ? 12 : 0}px"><label>${perSeg ? "이 문장의 화자 이름" : "이름"}</label>
         <input id="spk-input" type="text" value="${esc(cur)}" placeholder="예: 김윤찬" autocomplete="off" autocapitalize="off">
       </div>
-      ${people.length ? `<p class="note" style="margin:2px 0 6px">이미 붙인 이름</p><div class="chips" id="spk-people" style="padding:0;flex-wrap:wrap">${people.map((n) => `<button class="chip" data-n="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
-      <button class="btn btn-primary btn-block" id="spk-save" style="margin-top:14px">저장</button>
-      ${cur ? `<button class="btn btn-ghost btn-block" id="spk-clear" style="margin-top:8px">이름 지우기</button>` : ""}`,
+      ${people.length ? `<p class="note" style="margin:2px 0 6px">${perSeg ? "골라 붙이기" : "이미 붙인 이름"}</p><div class="chips" id="spk-people" style="padding:0;flex-wrap:wrap">${people.map((n) => `<button class="chip" data-n="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
+      <button class="btn btn-primary btn-block" id="spk-save" style="margin-top:14px">${perSeg ? "이 문장에 붙이기" : "저장"}</button>
+      ${cur ? `<button class="btn btn-ghost btn-block" id="spk-clear" style="margin-top:8px">${perSeg ? "이 문장 지정 해제" : "이름 지우기"}</button>` : ""}
+      ${perSeg && label ? `<button class="btn btn-ghost btn-block" id="spk-all" style="margin-top:8px">'${esc(speakerNameOf(label, rec.speakerNames || {}) || label)}' 문장 ${count}개 전부 바꾸기</button>` : ""}`,
   });
   $$("#spk-people .chip", sheet).forEach((b) => b.addEventListener("click", () => {
     const input = $("#spk-input", sheet);
     if (input) { input.value = b.dataset.n; input.focus(); }
   }));
+  $$("#spk-labels .chip", sheet).forEach((b) => b.addEventListener("click", () => {
+    const input = $("#spk-input", sheet);
+    if (input) { input.value = speakerNameOf(b.dataset.l, rec.speakerNames || {}) || b.dataset.l; input.focus(); }
+  }));
   const apply = async (name) => {
     const btn = $("#spk-save", sheet);
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
     try {
-      await renameSpeaker(rec, key, name);
+      await renameSpeaker(rec, label, name, perSeg ? segIndex : null);
       closeSheet();
-      openDetail(rec);
+      openDetail(rec, perSeg && segStart != null ? { seek: segStart } : {});
     } catch (e) {
       toast(e.message || "이름을 저장하지 못했습니다");
       if (btn) { btn.disabled = false; btn.textContent = "저장"; }
@@ -2450,6 +2494,12 @@ function openSpeakerNameSheet(rec, label) {
   };
   $("#spk-save", sheet).addEventListener("click", () => apply(($("#spk-input", sheet)?.value || "").trim()));
   $("#spk-clear", sheet)?.addEventListener("click", () => apply(""));
+  $("#spk-all", sheet)?.addEventListener("click", () => {
+    const v = ($("#spk-input", sheet)?.value || "").trim();
+    closeSheet();
+    openSpeakerNameSheet(rec, label);
+    if (v) { const inp = $("#spk-input"); if (inp) inp.value = v; }
+  });
   setTimeout(() => $("#spk-input", sheet)?.focus(), 120);
 }
 
@@ -2461,33 +2511,61 @@ async function flushSpeakerNames() {
   for (const base of bases.slice(0, 5)) {
     const loc = S.spkNames[base];
     const rec = S.records.find((r) => (r.base || r.id) === base);
-    if (!loc?.names || !rec?.fileId) continue;
-    if (rec.speakerNames && JSON.stringify(rec.speakerNames) === JSON.stringify(loc.names)) continue;
+    if (!loc || !rec?.fileId) continue;
+    const sameNames = JSON.stringify(rec.speakerNames || {}) === JSON.stringify(loc.names || {});
+    const sameSegs = JSON.stringify(rec.segmentSpeakers || {}) === JSON.stringify(loc.segments || {});
+    if (sameNames && sameSegs) continue;
     try {
-      await pushSpeakerNames(rec, loc.names, loc.updated_at || new Date().toISOString());
+      await pushSpeakerNames(rec, loc.names || {}, loc.segments || {}, loc.updated_at || new Date().toISOString());
     } catch { /* 다음 동기화에 다시 */ }
   }
 }
 
-async function pushSpeakerNames(rec, names, updatedAt) {
+async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().toISOString()) {
   const text = await drive.getText(rec.fileId);
   const data = JSON.parse(text);
-  data.speaker_names = names;
+  const segMap = segs == null ? (rec.segmentSpeakers || {}) : segs;
+  data.speaker_names = names || {};
   data.speaker_names_updated_at = updatedAt;
-  data.speakers_named = applySpeakerNames(rec.segments || [], names).speakers;
+  if (Object.keys(segMap || {}).length) {
+    data.segment_speakers = segMap;                    // 문장별 지정(키 = 세그먼트 i)
+    data.segment_speakers_updated_at = updatedAt;
+  } else if (data.segment_speakers) {
+    delete data.segment_speakers;
+    delete data.segment_speakers_updated_at;
+  }
+  const mappedSegs = applySpeakerNames(rec.segments || [], names || {}, segMap || {}).segments;
+  data.speakers_named = applySpeakerNames(rec.segments || [], names || {}, segMap || {}).speakers;
+  /* 맥이 목소리 색인(voiceprint)을 만들 수 있게 '이름 + 오디오 구간'을 남긴다.
+     한 문장만 지정해도 그 구간이 들어가므로, 다음 녹음부터 같은 목소리를 자동으로 붙일 수 있다. */
+  data.speaker_assignments = mappedSegs
+    .filter((s) => s.speaker && !/^화자\s*\d*$/.test(s.speaker) && Number.isFinite(Number(s.start)))
+    .slice(0, 400)
+    .map((s, n, arr) => {
+      const start = Number(s.start) || 0;
+      /* 끝 시각이 없으면 다음 문장 시작(없으면 +15초)까지를 그 사람의 목소리 구간으로 본다 */
+      const nextStart = arr.slice(n + 1).map((x) => Number(x.start)).filter((v) => Number.isFinite(v) && v > start).sort((a, b) => a - b)[0];
+      const end = s.end != null ? Number(s.end) : (nextStart != null ? nextStart : start + 15);
+      return { i: s.i, start, end, name: s.speaker, label: s.speakerLabel || "" };
+    });
+  data.speaker_assignments_updated_at = updatedAt;
   const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
   if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
   return res;
 }
 
-/* 이름을 붙이고 화면·기기·드라이브 JSON 에 함께 남긴다 */
-async function renameSpeaker(rec, label, name) {
+/* 이름을 붙이고 화면·기기·드라이브 JSON 에 함께 남긴다.
+   segIndex 가 있으면 그 문장만, 없으면 라벨(화자 1 등) 전체를 바꾼다. */
+async function renameSpeaker(rec, label, name, segIndex = null) {
   const base = rec.base || rec.id;
-  const next = setSpeakerName(rec.speakerNames || {}, label, name);
+  const names = { ...(rec.speakerNames || {}) };
+  const segs = { ...(rec.segmentSpeakers || {}) };
+  const nextNames = segIndex == null ? setSpeakerName(names, label || UNKNOWN_SPEAKER, name) : names;
+  const nextSegs = segIndex == null ? segs : setSegmentSpeaker(segs, segIndex, name);
   const updatedAt = new Date().toISOString();
-  applyNamesToRecord(rec, next);
+  applyNamesToRecord(rec, nextNames, nextSegs);
   reindex();
-  S.spkNames[base] = { names: next, updated_at: updatedAt };   // 기기 보관(오프라인·경합 대비)
+  S.spkNames[base] = { names: nextNames, segments: nextSegs, updated_at: updatedAt };   // 기기 보관
   await store.putRecords([rec]).catch(() => {});
   await store.speakerNamesSet(S.spkNames).catch(() => {});
   renderTimeline();
@@ -2495,17 +2573,9 @@ async function renameSpeaker(rec, label, name) {
   if (S.tab === "search") renderSearch();
   if (!rec.fileId || S.mode !== "live") return true;
   try {
-    const text = await drive.getText(rec.fileId);
-    const data = JSON.parse(text);
-    data.speaker_names = next;
-    data.speaker_names_updated_at = updatedAt;
-    data.speakers_named = rec.speakers;         // 사람이 읽기 좋게(라벨 speakers 는 그대로 둔다)
-    const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
-    if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
-    /* 기기 오버라이드는 남겨 둔다 — 다음 동기화가 Drive 에서 같은 값을 읽어 오면 그때 정리된다.
-       off-line 이었거나 경합으로 PATCH 가 늦으면 flushSpeakerNames() 가 다시 보낸다. */
+    await pushSpeakerNames(rec, nextNames, nextSegs, updatedAt);
     await store.putRecords([rec]).catch(() => {});
-    toast("화자 이름을 저장했습니다", 2200);
+    toast(segIndex == null ? "화자 이름을 저장했습니다" : "이 문장의 화자를 저장했습니다", 2200);
     return true;
   } catch (e) {
     toast("기기에는 저장했습니다 · 연결되면 드라이브에도 반영합니다", 3600);

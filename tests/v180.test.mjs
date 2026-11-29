@@ -290,7 +290,7 @@ test("요약 속 '화자 1' 도 이름으로 바뀌지만 '화자 10' 은 건드
 test("화자 이름은 화면·기기·드라이브 JSON 에 함께 남는다 (소스 확인)", () => {
   assert.match(appSrc, /function openSpeakerNameSheet/);
   assert.match(appSrc, /async function renameSpeaker/);
-  assert.match(appSrc, /data\.speaker_names = next;/);
+  assert.match(appSrc, /data\.speaker_names = names \|\| \{\};/);
   assert.match(appSrc, /data\.speaker_names_updated_at = updatedAt;/);
   assert.match(appSrc, /await drive\.updateText\(rec\.fileId/);
   assert.match(appSrc, /store\.speakerNamesSet/);
@@ -304,7 +304,7 @@ test("인물 탭은 이름 붙인 화자만 모은다('화자 1' 을 사람으�
 });
 
 test("기기 이름 표는 Drive 보다 최신일 때만 우선한다", () => {
-  assert.match(appSrc, /if \(local && \(!remote \|\| localAt >= remoteAt\)\) return \{ \.\.\.local \};/);
+  assert.match(appSrc, /if \(local && \(!remoteAt \|\| localAt >= remoteAt\)\) \{/);
   assert.match(appSrc, /delete S\.spkNames\[base\];/);
 });
 

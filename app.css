@@ -390,6 +390,12 @@ input,textarea{font:inherit;color:inherit}
 .tr-body{font-size:14.5px;line-height:1.6;letter-spacing:-.01em;color:var(--ink-2)}
 .tr.on .tr-body{color:var(--ink)}
 .tr-sp{font-size:10.5px;color:var(--acc-2);font-weight:600;margin-right:5px}
+/* v1.8.3: 문장별 화자 지정 — 배지를 탭하면 그 문장만 바꾼다 */
+.tr-spk{cursor:pointer;border-bottom:1px dashed rgba(201,239,92,.5);padding-bottom:1px;margin-right:6px}
+.tr-spk:active{opacity:.6}
+.tr-spk.empty{color:var(--muted-2);border-bottom-color:rgba(255,255,255,.18);font-weight:500}
+.tr-spk.pin{color:var(--acc);border-bottom-style:solid}
+.spk-mode{font-size:11.5px;color:var(--muted);padding:2px 0 10px}
 .tr-head{
   position:sticky;top:0;z-index:2;margin:12px 0 4px;padding:6px 2px 5px;
   font-size:10.5px;letter-spacing:.08em;color:var(--muted);font-weight:600;

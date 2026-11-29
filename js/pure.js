@@ -490,13 +490,14 @@ export function speakerRows(segments = [], speakers = [], names = {}) {
 }
 
 /* 표시용 매핑 적용 — 세그먼트의 speaker 를 표시 이름으로 바꾼 사본과 화자 목록을 돌려준다.
-   원래 라벨은 speakerLabel 에 남기므로 이름을 다시 바꿀 수 있다. */
-export function applySpeakerNames(segments = [], names = {}) {
+   ★ 문장별 지정(segMap)이 라벨 이름보다 우선한다 — 다자 대화를 문장마다 나눠 붙일 수 있게. */
+export function applySpeakerNames(segments = [], names = {}, segMap = {}) {
   const out = (segments || []).map((s) => {
     const label = String(s?.speakerLabel ?? s?.speaker ?? "");
+    const per = segmentNameOf(s, segMap);
     /* 라벨이 있으면 라벨→이름, 라벨이 없으면 '*' 지정(녹음 전체 한 사람) */
-    const name = label ? speakerNameOf(label, names) : speakerNameOf(UNKNOWN_SPEAKER, names);
-    return { ...s, speaker: name || label || "", speakerLabel: label };
+    const name = per || (label ? speakerNameOf(label, names) : speakerNameOf(UNKNOWN_SPEAKER, names));
+    return { ...s, speaker: name || label || "", speakerLabel: label, speakerPinned: !!per };
   });
   const seen = [];
   for (const s of out) {
@@ -504,6 +505,28 @@ export function applySpeakerNames(segments = [], names = {}) {
     if (v && !seen.includes(v)) seen.push(v);
   }
   return { segments: out, speakers: seen };
+}
+
+/* 문장(세그먼트)별 이름 — 키는 세그먼트 i(없으면 문장 순서). JSON 은 문자열 키를 쓴다. */
+export function segmentNameOf(seg, segMap = {}) {
+  if (!segMap || typeof segMap !== "object") return "";
+  const keys = [seg?.i, seg?.idx].filter((k) => k != null && k !== "").map(String);
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(segMap, k)) {
+      const v = normName(segMap[k]);
+      if (v) return v;
+    }
+  }
+  return "";
+}
+
+/* 문장별 지정 표에서 한 문장을 바꾼다(빈 값 = 지정 해제). */
+export function setSegmentSpeaker(segMap = {}, index = 0, name = "") {
+  const next = { ...(segMap || {}) };
+  const key = String(index ?? "");
+  const v = normName(name);
+  if (v) next[key] = v; else delete next[key];
+  return next;
 }
 
 /* 요약·액션 같은 글 속의 "화자 1" 을 이름으로 바꿔 보여 준다("화자 10" 을 건드리지 않게 경계). */
