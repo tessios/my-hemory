@@ -45,7 +45,12 @@ from pathlib import Path
 import numpy as np
 
 SAMPLE_RATE = 16000
-VOICEPRINT_FILE = "voiceprints.json"
+VOICEPRINT_FILE = "voiceprints.json"          # v1.8.5 이전 단일 파일(읽기만)
+
+
+def VOICEPRINT_FILE_BY_METHOD(method: str) -> str:
+    """방법별 색인 파일 — sherpa 색인과 mfcc 색인이 서로를 덮어쓰지 않게."""
+    return f"voiceprints.{(method or 'auto')}.json"
 
 # ── 이름 매칭 기본값 ────────────────────────────────────────────────
 #   맥 실측(CAM++ 192차원, 2026-11-29): 한 사람의 10초 창끼리 0.51~0.88(평균 0.69),
@@ -244,9 +249,9 @@ class Embedder:
         if wav.size < int(0.3 * SAMPLE_RATE):
             return np.zeros(0, dtype=np.float32)
         if self._ext is not None:
-            v = self._sherpa_embed(wav)
-            if v.size:
-                return v
+            # v1.8.5: 주 방법(sherpa)이 실패하면 빈 벡터를 돌려준다 — MFCC(40차원)로 조용히
+            # 대체하면 192차원 색인과 섞여 학습 전체가 깨진다(클로드 검토 B8).
+            return self._sherpa_embed(wav)
         if self._enc is not None:
             try:
                 from resemblyzer import preprocess_wav  # type: ignore
@@ -254,7 +259,7 @@ class Embedder:
                 v = np.asarray(self._enc.embed_utterance(w), dtype=np.float32)
                 return l2(v)
             except Exception:
-                pass                                  # 실패하면 폴백
+                return np.zeros(0, dtype=np.float32)   # 방법을 섞지 않는다
         return mfcc_embedding(wav)
 
 
@@ -406,9 +411,11 @@ def index_ready(rec: dict) -> bool:
 
 
 def norm_name(s: str) -> str:
+    """이름 표기 통일 — NFC + 가운데 연속 공백 하나(앱 normName 과 같은 규칙)."""
     try:
         import unicodedata
-        return " ".join(str(s or "").normalize("NFC").split())
+        t = " ".join(str(s or "").split())
+        return unicodedata.normalize("NFC", t)
     except Exception:
         return " ".join(str(s or "").split())
 
@@ -497,32 +504,63 @@ def _state_folder(be):
 
 
 def load_voiceprints(be, method: str) -> dict:
+    """방법별 색인 파일을 읽는다(v1.8.5). 예전 단일 파일(voiceprints.json)도 같은 방법이면 읽어 온다."""
     folder = _state_folder(be)
     try:
-        for item in be.list_json(folder):
-            if item.get("name") == VOICEPRINT_FILE:
-                vp = json.loads(be.read_bytes(item).decode("utf-8"))
-                if vp.get("method") and vp["method"] != method:
-                    vp = empty_voiceprints(method)      # 방법이 바뀌면 비교 불가 → 새로 시작
-                return vp
+        items = {it.get("name"): it for it in be.list_json(folder)}
     except Exception:
-        pass
+        items = {}
+    for fname in (VOICEPRINT_FILE_BY_METHOD(method), VOICEPRINT_FILE):
+        item = items.get(fname)
+        if not item:
+            continue
+        try:
+            vp = json.loads(be.read_bytes(item).decode("utf-8"))
+        except Exception:
+            continue
+        if vp.get("method") and vp["method"] != method:
+            continue                                    # 다른 방법의 색인과는 비교하지 않는다
+        return vp
     return empty_voiceprints(method)
 
 
 def save_voiceprints(be, vp: dict) -> None:
+    """방법별 파일로 저장한다. MFCC 는 같은 녹음 안 클러스터링 전용이라 색인으로 저장하지 않는다
+    (저장하면 sherpa 색인을 빈 mfcc 색인으로 덮어쓸 수 있었다 — 클로드 검토 B9)."""
+    method = (vp or {}).get("method") or ""
+    if not method or method == "mfcc":
+        return
     folder = _state_folder(be)
     try:
-        be.write_json(folder, VOICEPRINT_FILE, vp)
+        be.write_json(folder, VOICEPRINT_FILE_BY_METHOD(method), vp)
     except Exception:
         pass
 
 
 # ── 앱 지정(speaker_assignments)으로 색인 학습 ────────────────────
+def _parse_ts(s):
+    """앱(UTC Z)과 파이프라인(+09:00) 시각 문자열을 모두 datetime 으로."""
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _seen_at(data: dict, vp: dict, base: str):
+    """이 기록을 마지막으로 학습한 시각 — 색인 파일(learned)과 옛 기록 표시 중 최신."""
+    vals = [_parse_ts(data.get("_voiceprint_learned_at")),
+            _parse_ts((vp.get("learned") or {}).get(base))]
+    vals = [v for v in vals if v is not None]
+    return max(vals) if vals else None
+
+
 def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: int = 12) -> int:
     """최근 JSON 들의 speaker_assignments 를 읽어 목소리 색인을 갱신한다. 반환: 학습한 기록 수."""
     from hemory_pipeline import list_month_folders, log   # 순환 import 회피
 
+    if embedder.name == "mfcc":
+        # MFCC 폴백은 같은 녹음 안 클러스터링 전용 — 다른 녹음과 비교할 수 없어 색인을 만들지 않는다
+        return 0
     pairs = []                                   # (folder, json_item)
     try:
         for folder, _name in list_month_folders(be):
@@ -545,9 +583,17 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
         if not assigns:
             continue
         updated = str(data.get("speaker_assignments_updated_at") or "")
-        if data.get("_voiceprint_learned_at") and updated and data["_voiceprint_learned_at"] >= updated:
-            continue
         base = item.get("name", "").rsplit(".", 1)[0]
+        # v1.8.5: 문자열 비교 대신 시각으로 비교한다 — 앱은 UTC(Z), 파이프라인은 +09:00 이라
+        # 문자열로는 9시간 안에 고친 이름이 다시 학습되지 않았다(클로드 검토 B4).
+        up_dt = _parse_ts(updated)
+        seen_dt = _seen_at(data, vp, base)
+        if up_dt and seen_dt and seen_dt >= up_dt:
+            continue
+        def _mark_seen():
+            # 학습 완료 표시는 기록 JSON 이 아니라 색인 파일에 남긴다 — 학습이 사용자 이름을
+            # 옛 JSON 으로 되돌리는 경합을 없앤다(클로드 검토 O3/B10).
+            vp.setdefault("learned", {})[base] = updated or dt.datetime.now().astimezone().isoformat(timespec="seconds")
         if folder not in audios:
             try:
                 audios[folder] = be.list_audio(folder)
@@ -575,6 +621,7 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
                 per_name.setdefault(nm, []).append(vec)
                 sec_by_name[nm] = sec_by_name.get(nm, 0.0) + span.size / SAMPLE_RATE
         if not per_name:
+            _mark_seen()
             continue
         learned_any = False
         for name, vecs in per_name.items():
@@ -582,14 +629,18 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
                 continue
             upsert_sample(vp, name, base, vecs, sec_by_name.get(name, 0.0))
             learned_any = True
+        # 이름을 바꾸거나 지운 기록의 옛 표본은 지운다 — 고친 이름이 색인에 실제로 반영되게(클로드 검토 B7)
+        keep = set(per_name) | {norm_name(v) for v in (data.get("speaker_names") or {}).values() if v}
+        for person in list((vp.get("people") or {}).keys()):
+            samples = (vp["people"][person].get("samples") or {})
+            if base in samples and person not in keep:
+                samples.pop(base, None)
+                if not samples:
+                    vp["people"].pop(person, None)
+        _mark_seen()
         if not learned_any:
             continue
         learned += 1
-        data["_voiceprint_learned_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-        try:
-            be.write_json(folder, item["name"], data)      # 같은 파일 갱신(학습 표시만 추가)
-        except Exception:
-            pass
     if learned:
         save_voiceprints(be, vp)
         log(f"  · 목소리 색인 갱신 {learned}건 · 사람 {(vp.get('people') or {}) and len(vp['people'])}명")
@@ -608,8 +659,51 @@ def load_wav_bytes(be, item: dict) -> np.ndarray:
 
 
 # ── 전사 결과에 화자 자동 배정 ────────────────────────────────────
+SOLO_MEAN_COS = 0.62       # 평균을 빼기 전 벡터들의 평균 쌍별 코사인이 이보다 높으면 '혼자 말한 메모'로 본다
+                           #   (혼자 메모는 평균을 빼면 화자 성분까지 지워져 문장마다 갈라진다 — 클로드 검토, 값은 실측 필요)
+
+
+def _likely_multi(vectors: list[np.ndarray]) -> bool:
+    """같은 녹음 안에 화자가 둘 이상인지 — 평균을 빼도 되는지 판단한다."""
+    good = [v for v in vectors if v is not None and np.size(v)]
+    if len(good) < 3:
+        return False
+    sel = [good[i] for i in np.linspace(0, len(good) - 1, min(len(good), 20)).astype(int)]
+    sims = [cosine(sel[i], sel[j]) for i in range(len(sel)) for j in range(i + 1, len(sel))]
+    return bool(sims) and float(np.mean(sims)) < SOLO_MEAN_COS
+
+
+def _cohort_vectors(vp: dict) -> list[np.ndarray]:
+    """이름 없는 과거 화자 중심(비교군)."""
+    out = []
+    for c in (vp.get("cohort") or []):
+        v = c.get("v") if isinstance(c, dict) else c
+        if v:
+            out.append(np.asarray(v, dtype=np.float32))
+    return out
+
+
+def _remember_cohort(vp: dict, centroids: dict[int, np.ndarray], matched: dict) -> int:
+    """이름이 붙지 않은 화자 중심을 비교군으로 쌓는다 — 색인에 사람이 하나뿐일 때
+    margin 이 무의미해지는 것을 막는다(클로드 검토). 색인에 사람이 있을 때만 쌓는다."""
+    if not (vp.get("people") or {}):
+        return 0
+    lst = vp.setdefault("cohort", [])
+    added = 0
+    for lab, c in centroids.items():
+        if lab in matched or not np.size(c):
+            continue
+        lst.append({"v": [round(float(x), 6) for x in c],
+                    "at": dt.datetime.now().astimezone().isoformat(timespec="seconds")})
+        added += 1
+    if len(lst) > COHORT_MAX:
+        vp["cohort"] = lst[-COHORT_MAX:]
+    return added
+
+
 def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: dict,
-                    threshold: float = MATCH_THRESHOLD) -> dict:
+                    threshold: float = MATCH_THRESHOLD,
+                    cluster_threshold: float = CLUSTER_THRESHOLD) -> dict:
     """세그먼트 목록 → {speakers, speaker_names, segments(speaker 채움), clusters, matched}"""
     vecs, idxs = [], []
     for i, s in enumerate(segs):
@@ -623,9 +717,11 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
             continue
         vecs.append(embedder.embed(span))
         idxs.append(i)
-    vecs = center_vectors(vecs)                       # 같은 방·같은 폰 성분 제거
-    labels = merge_small_clusters(vecs, cluster_embeddings(vecs))
-    centroids = cluster_centroids(vecs, labels)
+    # 혼자 말한 메모면 평균 빼기를 건너뛴다(빼면 화자 성분까지 지워져 과분할된다 — v1.8.5)
+    multi = _likely_multi(vecs)
+    cen = center_vectors(vecs) if multi else vecs
+    labels = merge_small_clusters(cen, cluster_embeddings(cen, threshold=cluster_threshold))
+    centroids = cluster_centroids(vecs, labels)       # ★ 매칭은 색인 표본(평균을 빼지 않은 벡터)과 같은 공간에서
     sec_by_cluster: dict[int, float] = {}
     for i, lab in zip(idxs, labels):
         if lab < 0:
@@ -635,13 +731,18 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
             sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
         except Exception:
             sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + 2.0
-    matched = match_names(centroids, vp, threshold=threshold, sec_by_cluster=sec_by_cluster)
+    matched = match_names(centroids, vp, threshold=threshold, sec_by_cluster=sec_by_cluster,
+                          cohort=_cohort_vectors(vp))
+    cohort_added = _remember_cohort(vp, centroids, matched)
     names = {lab: name for lab, (name, _sim) in matched.items()}
+    # 1초 미만 구간은 앞 화자를 이어받는다. 녹음 첫머리처럼 앞 화자가 없으면
+    # 무조건 화자 1(0번)이 아니라 뒤에 나오는 첫 화자를 쓴다(v1.8.5).
+    first_valid = next((l for l in labels if l >= 0), 0)
     out_segs = []
     last_lab = None
     for (i, lab) in zip(idxs, labels):
         if lab < 0:
-            lab = last_lab if last_lab is not None else 0     # 짧은 문장은 앞 화자로
+            lab = last_lab if last_lab is not None else first_valid
         last_lab = lab
         s = dict(segs[i])
         s["speaker"] = names.get(lab) or label_for_cluster(lab)
@@ -660,6 +761,8 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
         "matched_score": {label_for_cluster(k): v[1] for k, v in matched.items()},
         "centroids": {label_for_cluster(k): [round(float(x), 5) for x in c] for k, c in centroids.items()},
         "method": embedder.name,
+        "centered": bool(multi),
+        "cohort_added": cohort_added,
     }
 
 

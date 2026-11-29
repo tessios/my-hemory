@@ -458,7 +458,10 @@ export function baseHasSession(base = "", sidTag = "") {
 export const UNKNOWN_SPEAKER = "*";   // 라벨 없는(화자 미확인) 세그먼트의 키
 
 export function normName(s = "") {
-  try { return String(s).normalize("NFC").trim(); } catch { return String(s || "").trim(); }
+  /* 파이프라인 norm_name 과 같은 규칙 — NFC + 가운데 연속 공백 하나로.
+     (앞뒤만 자르면 "김 윤찬"과 "김윤찬"이 다른 키가 되어 색인이 갈라진다 — 클로드 검토) */
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  try { return t.normalize("NFC"); } catch { return t; }
 }
 
 export function speakerNameOf(label, names = {}) {
@@ -540,19 +543,33 @@ export function spanNameOf(seg, spans = null) {
   const start = Number(seg?.start);
   if (!Number.isFinite(start)) return "";
   let best = null, bestD = Infinity;
+  /* v1.8.5: 시작점 거리 대신 시간 겹침으로 찾는다 — 짧은 문장이 이웃에 붙는 것을 막는다(클로드 검토 U2).
+     지정 구간과 겹치는 비율이 큰 쪽, 겹침이 없으면 1.5초 안에서 가장 가까운 시작점. */
+  const end = Number(seg?.end);
+  let bestOverlap = 0, bestOverlapSpan = null;
   for (const sp of spans) {
-    const d = Math.abs(Number(sp?.start) - start);
+    const a = Number(sp?.start), b = Number(sp?.end);
+    if (!Number.isFinite(a)) continue;
+    const d = Math.abs(a - start);
     if (Number.isFinite(d) && d < bestD) { bestD = d; best = sp; }
+    if (!Number.isFinite(b) || !Number.isFinite(end)) continue;
+    const ov = Math.min(b, end) - Math.max(a, start);
+    const spanLen = Math.max(0.001, Math.min(b - a, end - start));
+    const ratio = ov > 0 ? ov / spanLen : 0;
+    if (ratio > bestOverlap) { bestOverlap = ratio; bestOverlapSpan = sp; }
   }
+  if (bestOverlapSpan && bestOverlap >= 0.3) return normName(bestOverlapSpan.name || "");
   if (!best || bestD > 1.5) return "";          // 1.5초 안의 가장 가까운 문장
   return normName(best?.name || "");
 }
 
 /* 문장별 지정 표에서 한 문장을 바꾼다(빈 값 = 지정 해제). */
 export function setSegmentSpan(spans = [], start = null, end = null, name = "", segMapKey = null) {
+  /* v1.8.5: 같은 지정(같은 i 또는 시작 0.25초 이내)만 교체한다 —
+     1.5초 허용은 빠르게 주고받는 대화에서 이웃 문장 지정을 지웠다(클로드 검토 U1). */
   const out = (Array.isArray(spans) ? spans : []).filter((s) => {
     if (segMapKey != null && String(s?.i) === String(segMapKey)) return false;
-    return Math.abs(Number(s?.start) - Number(start)) > 1.5;
+    return Math.abs(Number(s?.start) - Number(start)) > 0.25;
   });
   const v = normName(name);
   if (v && Number.isFinite(Number(start))) out.push({ i: segMapKey, start: Number(start), end: end == null ? null : Number(end), name: v });

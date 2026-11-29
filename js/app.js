@@ -2152,9 +2152,13 @@ function speakerIndex() {
     const sp = r.speakers || [];
     const ts = new Date(r.started_at).getTime() || 0;
     const seen = new Set();
+    /* 이 기록에서 '제안'으로만 나온 이름 — 확정 목록(sp)에 있어도 사람으로 세지 않는다 */
+    const autoOnly = new Set((r.segments || []).filter((s) => s.speakerAuto && s.speaker).map((s) => s.speaker));
     for (const s of r.segments || []) {
       const name = s.speaker || (sp.length === 1 ? sp[0] : "");
       if (!name || generic(name)) continue;
+      /* v1.8.5: 목소리 색인이 '제안'한 이름은 확정된 사람으로 세지 않는다(클로드 검토 U6) */
+      if (s.speakerAuto) continue;
       const p = touch(name);
       p.records.add(r.id);
       p.segs += 1;
@@ -2164,6 +2168,7 @@ function speakerIndex() {
     }
     for (const name of sp) {
       if (seen.has(name) || generic(name)) continue;
+      if (autoOnly.has(name)) continue;
       const p = touch(name);
       p.records.add(r.id);
       p.last = Math.max(p.last, ts);
@@ -2541,7 +2546,8 @@ async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().
     delete data.segment_speakers_updated_at;
     delete data.segment_speaker_spans;
   }
-  const mappedSegs = applySpeakerNames(rec.segments || [], names || {}, segMap || {}).segments;
+  /* v1.8.5: 시각 기반 지정(spans)도 같이 넘긴다 — 재전사 뒤 문장 지정이 학습에서 빠지던 문제(클로드 검토 B15) */
+  const mappedSegs = applySpeakerNames(rec.segments || [], names || {}, segMap || {}, spanList).segments;
   data.speakers_named = applySpeakerNames(rec.segments || [], names || {}, segMap || {}, spanList).speakers;
   /* 맥이 목소리 색인(voiceprint)을 만들 수 있게 '이름 + 오디오 구간'을 남긴다.
      한 문장만 지정해도 그 구간이 들어가므로, 다음 녹음부터 같은 목소리를 자동으로 붙일 수 있다. */

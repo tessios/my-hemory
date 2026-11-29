@@ -81,12 +81,20 @@ class TestVoice(unittest.TestCase):
         self.assertLess(abs(float(np.mean([float(v @ C[0]) for v in C]))), 0.6)
 
     def test_match_needs_margin(self):
+        # v1.8.5: 표본(samples)으로 색인 자격을 채운 뒤, 차이 조건만으로 막히는지 본다.
+        #   (예전에는 update_voiceprint(vec) 만 넣어 후보가 0명이라 항상 {} 로 통과했다 — 클로드 검토 B14)
         vp = hv.empty_voiceprints("test")
         a = vec(1)
-        hv.update_voiceprint(vp, "A", [a])
-        hv.update_voiceprint(vp, "B", [vec(1, noise=0.01)])   # 거의 같은 목소리 두 이름
+        b = hv.l2(a * 0.75 + vec(2) * 0.66)          # a 와 코사인 0.75 쯤 되는 다른 목소리
+        for nm, v in (("A", a), ("B", b)):
+            hv.upsert_sample(vp, nm, "r1", [v], sec=30)
+            hv.upsert_sample(vp, nm, "r2", [v], sec=30)
+        self.assertTrue(hv.index_ready(vp["people"]["A"]))
         hit = hv.match_names({0: a}, vp, threshold=0.5, margin=0.5)
         self.assertEqual(hit, {}, "1·2등 차이가 작으면 붙이지 않는다")
+        hit2 = hv.match_names({0: a}, vp, threshold=0.5, margin=0.05)
+        self.assertEqual(len(hit2), 1, "차이 조건을 풀면 후보가 실제로 잡힌다")
+        self.assertEqual(hit2[0][0], "A")
 
     def test_update_keeps_dimension_and_count(self):
         vp = hv.empty_voiceprints("test")
@@ -99,9 +107,11 @@ class TestVoice(unittest.TestCase):
 
     def test_method_mismatch_ignored(self):
         vp = hv.empty_voiceprints("resemblyzer")
-        vp["people"]["A"] = {"vec": [0.1] * 8, "n": 1}
+        e8 = hv.l2(np.ones(8, dtype=np.float32))
+        hv.upsert_sample(vp, "A", "r1", [e8], sec=30)
+        hv.upsert_sample(vp, "A", "r2", [e8], sec=30)
         # 차원이 다르면 비교하지 않는다
-        self.assertEqual(hv.match_names({0: vec(1, dim=16)}, vp), {})
+        self.assertEqual(hv.match_names({0: vec(1, dim=16)}, vp, threshold=0.1, sec_by_cluster={0: 30}), {})
 
     def test_assign_speakers_labels_and_names(self):
         segs = [{"i": 0, "start": 0, "end": 2, "text": "a"}, {"i": 1, "start": 2, "end": 4, "text": "b"}]
@@ -135,6 +145,100 @@ class TestFiles(unittest.TestCase):
         self.assertEqual(vp["schema"], "hemory.voiceprints.v1")
         self.assertEqual(vp["method"], "resemblyzer")
         self.assertEqual(vp["people"], {})
+
+class TestV185Fixes(unittest.TestCase):
+    def test_norm_name_collapses_inner_spaces_and_nfc(self):
+        import unicodedata
+        decomposed = unicodedata.normalize("NFD", "김윤찬")
+        self.assertEqual(hv.norm_name(decomposed), "김윤찬")
+        self.assertEqual(hv.norm_name("  김  윤찬 "), "김 윤찬")
+        self.assertEqual(hv.norm_name("김 윤찬"), hv.norm_name("김  윤찬"))
+
+    def test_parse_ts_handles_z_and_offset(self):
+        a = hv._parse_ts("2026-11-30T00:00:00.000Z")
+        b = hv._parse_ts("2026-11-30T09:00:00+09:00")
+        self.assertIsNotNone(a)
+        self.assertEqual(a, b)
+        self.assertIsNone(hv._parse_ts(""))
+        self.assertIsNone(hv._parse_ts("nope"))
+
+    def test_seen_at_takes_latest(self):
+        vp = {"learned": {"rec": "2026-11-30T00:00:00.000Z"}}
+        data = {"_voiceprint_learned_at": "2026-11-30T10:00:00+09:00"}
+        self.assertEqual(hv._seen_at(data, vp, "rec"), hv._parse_ts("2026-11-30T01:00:00+00:00"))
+
+    def test_cohort_only_when_index_has_people(self):
+        vp = hv.empty_voiceprints("test")
+        self.assertEqual(hv._remember_cohort(vp, {0: vec(1)}, {}), 0)
+        self.assertEqual(vp.get("cohort"), None)
+        hv.upsert_sample(vp, "A", "r1", [vec(1)], sec=30)
+        hv.upsert_sample(vp, "A", "r2", [vec(1)], sec=30)
+        self.assertEqual(hv._remember_cohort(vp, {0: vec(1), 1: vec(9)}, {0: ("A", 0.9)}), 1)
+        self.assertEqual(len(vp["cohort"]), 1)
+
+    def test_cohort_trims(self):
+        vp = hv.empty_voiceprints("test")
+        hv.upsert_sample(vp, "A", "r1", [vec(1)], sec=30)
+        vp["cohort"] = [{"v": list(vec(2))} for _ in range(hv.COHORT_MAX)]
+        hv._remember_cohort(vp, {0: vec(9)}, {})
+        self.assertEqual(len(vp["cohort"]), hv.COHORT_MAX)
+
+    def test_likely_multi(self):
+        solo = [vec(1, noise=0.02) for _ in range(6)]
+        self.assertFalse(hv._likely_multi(solo), "같은 목소리만 있으면 혼자 말한 메모")
+        mixed = [vec(1, noise=0.02) for _ in range(4)] + [vec(9, noise=0.02) for _ in range(4)]
+        self.assertTrue(hv._likely_multi(mixed), "다른 목소리가 섞이면 여러 명")
+
+    def test_embeddings_do_not_mix_methods(self):
+        emb = hv.Embedder("mfcc")
+        emb._ext = object()                     # sherpa 가 붙은 척
+        emb._sherpa_embed = lambda wav: np.zeros(0, dtype=np.float32)   # 구간 실패
+        out = emb.embed(np.ones(hv.SAMPLE_RATE, dtype=np.float32))
+        self.assertEqual(out.size, 0, "주 방법이 실패하면 MFCC 로 섞지 않고 빈 벡터")
+
+
+class FakeBe:
+    def __init__(self):
+        self.files = {}
+
+    def folder(self, name):
+        return name
+
+    def list_json(self, folder):
+        return [{"name": n} for n in list(self.files) if str(n).endswith(".json")]
+
+    def read_bytes(self, item):
+        return self.files[item["name"]]
+
+    def write_json(self, folder, name, data):
+        self.files[name] = json.dumps(data).encode("utf-8")
+        return name
+
+
+class TestVoiceprintFiles(unittest.TestCase):
+    def test_method_specific_file(self):
+        be = FakeBe()
+        vp = hv.empty_voiceprints("sherpa")
+        hv.upsert_sample(vp, "A", "r1", [vec(1)], sec=30)
+        hv.save_voiceprints(be, vp)
+        self.assertIn("voiceprints.sherpa.json", be.files)
+        back = hv.load_voiceprints(be, "sherpa")
+        self.assertIn("A", back["people"])
+        # 다른 방법으로 열면 남의 색인을 쓰지 않는다
+        self.assertEqual(hv.load_voiceprints(be, "resemblyzer")["people"], {})
+
+    def test_mfcc_not_saved(self):
+        be = FakeBe()
+        vp = hv.empty_voiceprints("mfcc")
+        hv.upsert_sample(vp, "A", "r1", [vec(1)], sec=30)
+        hv.save_voiceprints(be, vp)
+        self.assertEqual(be.files, {}, "MFCC 색인은 저장하지 않는다(색인 덮어쓰기 방지)")
+
+    def test_legacy_file_read_when_method_matches(self):
+        be = FakeBe()
+        be.files["voiceprints.json"] = json.dumps(hv.empty_voiceprints("sherpa")).encode()
+        self.assertEqual(hv.load_voiceprints(be, "sherpa")["method"], "sherpa")
+        self.assertEqual(hv.load_voiceprints(be, "resemblyzer")["people"], {})
 
 
 if __name__ == "__main__":

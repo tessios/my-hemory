@@ -156,7 +156,7 @@ DEFAULTS = {
         "enabled": True,             # 전사 뒤 화자 임베딩으로 화자 1·2 를 나눈다
         "method": "auto",            # auto | resemblyzer | mfcc
         "cluster_threshold": 0.50,   # 같은 녹음 안에서 같은 화자로 묶는 기준(CAM++ 실측)
-        "match_threshold": 0.62,     # 색인과 비교해 실제 이름을 붙이는 기준
+        "match_threshold": 0.68,     # 색인과 비교해 실제 이름을 붙이는 기준(클로드 검토 후 중심 단위 0.68)
         "harvest_every_sec": 600,    # 앱에서 붙인 이름으로 색인을 다시 학습하는 주기
     },
     "asr": {
@@ -918,7 +918,8 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
     """전사 세그먼트에 목소리 색인을 적용한다(segments 의 speaker 를 채운다). 반환: 로그 문구."""
     import tempfile
 
-    from hemory_voice import Embedder, assign_speakers, load_voiceprints, load_wav
+    from hemory_voice import (MATCH_THRESHOLD, CLUSTER_THRESHOLD, Embedder, assign_speakers,
+                              load_voiceprints, load_wav, save_voiceprints)
 
     vcfg = cfg.get("voice") or {}
     if not segs:
@@ -931,8 +932,12 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
         wav = load_wav(fh.name)
     be = make_backend(cfg)
     vp = load_voiceprints(be, emb.name)
+    # 임계값은 설정값을 쓰되, 없으면 모듈 기본값 — 예전에 코드가 0.62로 덮어써 0.68 이 적용되지 않았다(클로드 검토 B1·B2)
     res = assign_speakers(segs, wav, emb, vp,
-                          threshold=float(vcfg.get("match_threshold", 0.62)))
+                          threshold=float(vcfg.get("match_threshold") or MATCH_THRESHOLD),
+                          cluster_threshold=float(vcfg.get("cluster_threshold") or CLUSTER_THRESHOLD))
+    if res.get("cohort_added"):
+        save_voiceprints(be, vp)          # 비교군(이름 없는 화자 중심)을 다음 녹음을 위해 남긴다
     for i, s in enumerate(res["segments"]):
         if i < len(segs):
             segs[i]["speaker"] = s.get("speaker", "")
@@ -946,6 +951,7 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
 
 def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = False) -> str | None:
     name = item["name"]
+    _AUTO_NAMES.clear()          # 앞 파일의 자동 이름이 이 녹음에 붙지 않게(클로드 검토 B3)
     started = parse_stamp(item["base"]) or item["created"].astimezone()
     month = be.month_folder(started)
     if be.has_json(month, item["base"]) and not force:
@@ -1004,6 +1010,8 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
         log(f"  ! 목소리 분석 건너뜀: {e}")
 
     segs, diar = diarize(segs, data, item, cfg)
+    if voice_info:
+        diar = "voiceprint"      # 목소리로 나눈 기록임을 남긴다(클로드 검토 B13)
     log(f"  · 화자: {diar}, 문장 {len(segs)}개")
 
     hint = f"파일 이름: {name}"
