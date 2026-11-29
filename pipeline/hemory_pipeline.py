@@ -155,8 +155,8 @@ DEFAULTS = {
     "voice": {
         "enabled": True,             # 전사 뒤 화자 임베딩으로 화자 1·2 를 나눈다
         "method": "auto",            # auto | resemblyzer | mfcc
-        "cluster_threshold": 0.72,   # 같은 녹음 안에서 같은 화자로 묶는 기준
-        "match_threshold": 0.78,     # 색인과 비교해 실제 이름을 붙이는 기준
+        "cluster_threshold": 0.50,   # 같은 녹음 안에서 같은 화자로 묶는 기준(CAM++ 실측)
+        "match_threshold": 0.62,     # 색인과 비교해 실제 이름을 붙이는 기준
         "harvest_every_sec": 600,    # 앱에서 붙인 이름으로 색인을 다시 학습하는 주기
     },
     "asr": {
@@ -901,7 +901,7 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
     be = make_backend(cfg)
     vp = load_voiceprints(be, emb.name)
     res = assign_speakers(segs, wav, emb, vp,
-                          threshold=float(vcfg.get("match_threshold", 0.78)))
+                          threshold=float(vcfg.get("match_threshold", 0.62)))
     for i, s in enumerate(res["segments"]):
         if i < len(segs):
             segs[i]["speaker"] = s.get("speaker", "")

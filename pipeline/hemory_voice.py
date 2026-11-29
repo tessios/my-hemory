@@ -48,11 +48,14 @@ SAMPLE_RATE = 16000
 VOICEPRINT_FILE = "voiceprints.json"
 
 # ── 이름 매칭 기본값 ────────────────────────────────────────────────
-#   같은 사람의 다른 녹음 임베딩은 보통 0.75~0.9, 다른 사람은 0.2~0.5 로 갈린다.
-#   잘못 붙는 것보다 안 붙는 편이 낫다(사용자가 앱에서 고칠 수 있으므로) → 보수적으로.
-MATCH_THRESHOLD = 0.78
-MATCH_MARGIN = 0.04          # 1등과 2등의 차이가 이보다 작으면 붙이지 않는다
-CLUSTER_THRESHOLD = 0.72     # 같은 녹음 안에서 같은 화자로 묶는 기준
+#   맥 실측(CAM++ 192차원, 2026-11-29): 한 사람의 10초 창끼리 0.51~0.88(평균 0.69),
+#   다른 녹음(같은 사람·다른 상황) 0.45~0.69. 다른 사람은 보통 0.2~0.45 로 갈린다.
+#   · 같은 녹음 안 클러스터링은 0.50 — 같은 사람을 쪼개지 않으면서 다른 사람은 나눈다.
+#   · 이름 자동 부여는 0.62 — 잘못 붙는 것보다 안 붙는 편이 낫다(앱에서 고칠 수 있으므로).
+MATCH_THRESHOLD = 0.62
+MATCH_MARGIN = 0.05          # 1등과 2등의 차이가 이보다 작으면 붙이지 않는다
+CLUSTER_THRESHOLD = 0.50     # 같은 녹음 안에서 같은 화자로 묶는 기준
+MIN_CLUSTER_SHARE = 0.06     # 전체 문장의 6% 미만 & 3문장 미만인 클러스터는 가장 가까운 큰 화자로 합친다
 MIN_SPAN_SEC = 1.0           # 너무 짧은 문장은 임베딩이 불안정 → 클러스터링에서 제외
 MAX_ASSIGNMENTS = 400
 
@@ -278,6 +281,38 @@ def cluster_embeddings(vectors: list[np.ndarray], threshold: float = CLUSTER_THR
     return labels
 
 
+def merge_small_clusters(vectors: list[np.ndarray], labels: list[int],
+                         min_share: float = MIN_CLUSTER_SHARE) -> list[int]:
+    """너무 작은 클러스터(잡음·한두 문장)는 가장 가까운 큰 화자로 합친다 — 과분할 방지."""
+    valid = [l for l in labels if l >= 0]
+    if not valid:
+        return labels
+    counts = {c: valid.count(c) for c in set(valid)}
+    total = len(valid)
+    big = [c for c, n in counts.items() if n >= 3 and n >= total * min_share]
+    if not big or len(big) == len(counts):
+        return labels
+    centroids = cluster_centroids(vectors, labels)
+    remap = {}
+    for c in counts:
+        if c in big:
+            continue
+        best, best_sim = None, -1.0
+        for b in big:
+            sim = cosine(centroids.get(c, np.zeros(0, dtype=np.float32)), centroids.get(b, np.zeros(0, dtype=np.float32)))
+            if sim > best_sim:
+                best, best_sim = b, sim
+        if best is not None:
+            remap[c] = best
+    out = [remap.get(l, l) for l in labels]
+    # 번호를 다시 0..n-1 로(등장 순)
+    order = {}
+    for l in out:
+        if l >= 0 and l not in order:
+            order[l] = len(order)
+    return [order.get(l, l) if l >= 0 else l for l in out]
+
+
 def cluster_centroids(vectors: list[np.ndarray], labels: list[int]) -> dict[int, np.ndarray]:
     out: dict[int, list[np.ndarray]] = {}
     for v, lab in zip(vectors, labels):
@@ -469,7 +504,7 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
             continue
         vecs.append(embedder.embed(span))
         idxs.append(i)
-    labels = cluster_embeddings(vecs)
+    labels = merge_small_clusters(vecs, cluster_embeddings(vecs))
     centroids = cluster_centroids(vecs, labels)
     matched = match_names(centroids, vp, threshold=threshold)
     names = {lab: name for lab, (name, _sim) in matched.items()}
