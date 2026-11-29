@@ -12,6 +12,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   applySpeakerNames, segmentNameOf, setSegmentSpeaker, speakerRows, UNKNOWN_SPEAKER,
+  spanNameOf, setSegmentSpan, autoNameOf,
 } from "../js/pure.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -80,6 +81,36 @@ test("두 번 적용해도 결과가 같다(멱등) — applyNamesToRecord 를 �
 test("라벨 요약 행은 문장 지정과 별개로 유지된다(전체 바꾸기 근거)", () => {
   const rows = speakerRows(segs, ["화자 1", "화자 2"], { "화자 1": "김윤찬" });
   assert.deepEqual(rows.map((r) => [r.label, r.name, r.count]), [["화자 1", "김윤찬", 2], ["화자 2", "", 1]]);
+});
+
+test("재전사로 문장 번호가 밀려도 시작 시각으로 이름을 되찾는다(라벨 안정성)", () => {
+  // 사용자가 12초 문장(화자 2)에 '김명화'를 붙였다 → spans 에 기록
+  const spans = setSegmentSpan([], 12, 18, "김명화", 1);
+  assert.deepEqual(spans, [{ i: 1, start: 12, end: 18, name: "김명화" }]);
+  // 다시 전사돼 i 가 0에서 2로 밀린 경우: segMap 의 '1' 은 없지만 시작 시각이 같다
+  const reseg = [{ i: 0, start: 0, speaker: "화자 1", text: "a" },
+                 { i: 1, start: 12, speaker: "화자 3", text: "개선권고 7건입니다" },
+                 { i: 2, start: 25, speaker: "화자 1", text: "c" }];
+  const mapped = applySpeakerNames(reseg, {}, {}, spans);
+  assert.equal(mapped.segments[1].speaker, "김명화", "시작 시각으로 되찾아야 한다");
+  assert.equal(mapped.segments[0].speaker, "화자 1");
+  assert.equal(spanNameOf({ start: 30 }, spans), "", "1.5초 넘게 떨어지면 붙이지 않는다");
+  const cleared = setSegmentSpan(spans, 12, 18, "", 1);
+  assert.deepEqual(cleared, [], "지정 해제 시 시각 항목도 지운다");
+});
+
+test("목소리 색인의 자동 이름은 '제안'으로만 붙고 학습에 들어가지 않는다", () => {
+  const auto = { "화자 2": { name: "김명화", score: 0.71 } };
+  const mapped = applySpeakerNames(segs, { "화자 1": "김윤찬" }, {}, null, auto);
+  assert.equal(mapped.segments[1].speaker, "김명화", "사용자 이름이 없는 라벨에만 제안을 붙인다");
+  assert.equal(mapped.segments[1].speakerAuto, true);
+  assert.equal(mapped.segments[0].speaker, "김윤찬");
+  assert.equal(mapped.segments[0].speakerAuto, false, "사용자가 붙인 이름은 자동이 아니다");
+  // 사용자가 직접 붙이면 제안을 덮어쓴다
+  const over = applySpeakerNames(segs, {}, { "1": "박서진" }, null, auto);
+  assert.equal(over.segments[1].speaker, "박서진");
+  assert.equal(over.segments[1].speakerAuto, false);
+  assert.equal(autoNameOf("화자 9", auto), "");
 });
 
 test("UI: 전사 배지가 탭 가능하고 '이 문장만 / 전체' 두 모드가 있다", () => {

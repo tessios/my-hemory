@@ -491,13 +491,16 @@ export function speakerRows(segments = [], speakers = [], names = {}) {
 
 /* 표시용 매핑 적용 — 세그먼트의 speaker 를 표시 이름으로 바꾼 사본과 화자 목록을 돌려준다.
    ★ 문장별 지정(segMap)이 라벨 이름보다 우선한다 — 다자 대화를 문장마다 나눠 붙일 수 있게. */
-export function applySpeakerNames(segments = [], names = {}, segMap = {}) {
+export function applySpeakerNames(segments = [], names = {}, segMap = {}, spans = null, auto = null) {
   const out = (segments || []).map((s) => {
     const label = String(s?.speakerLabel ?? s?.speaker ?? "");
-    const per = segmentNameOf(s, segMap);
+    const per = segmentNameOf(s, segMap) || spanNameOf(s, spans);
     /* 라벨이 있으면 라벨→이름, 라벨이 없으면 '*' 지정(녹음 전체 한 사람) */
-    const name = per || (label ? speakerNameOf(label, names) : speakerNameOf(UNKNOWN_SPEAKER, names));
-    return { ...s, speaker: name || label || "", speakerLabel: label, speakerPinned: !!per };
+    const user = per || (label ? speakerNameOf(label, names) : speakerNameOf(UNKNOWN_SPEAKER, names));
+    /* 목소리 색인이 자동으로 붙인 '제안' — 사용자가 붙인 이름이 없을 때만, 그리고 학습에는 쓰지 않는다 */
+    const guess = !user && label ? autoNameOf(label, auto) : (!user && !label ? autoNameOf(UNKNOWN_SPEAKER, auto) : "");
+    const name = user || guess;
+    return { ...s, speaker: name || label || "", speakerLabel: label, speakerPinned: !!per, speakerAuto: !user && !!guess };
   });
   const seen = [];
   for (const s of out) {
@@ -520,7 +523,43 @@ export function segmentNameOf(seg, segMap = {}) {
   return "";
 }
 
+/* 자동 이름(제안) 조회 — {라벨: {name, score}} 또는 {라벨: 이름} 둘 다 받는다 */
+export function autoNameOf(label, auto = null) {
+  if (!auto || typeof auto !== "object") return "";
+  const key = String(label ?? "");
+  const v = Object.prototype.hasOwnProperty.call(auto, key) ? auto[key] : null;
+  if (!v) return "";
+  const nm = typeof v === "string" ? v : (v.name || "");
+  return normName(nm);
+}
+
+/* 시간대(span) 기준 이름 — 전사가 다시 돌아 문장 번호(i)가 밀려도 같은 시각의 문장에 이름이 붙는다.
+   파이프라인이 재전사하면 i 가 달라진다. 그래서 start 로 되찾는 두 번째 열쇠를 둔다. */
+export function spanNameOf(seg, spans = null) {
+  if (!Array.isArray(spans) || !spans.length) return "";
+  const start = Number(seg?.start);
+  if (!Number.isFinite(start)) return "";
+  let best = null, bestD = Infinity;
+  for (const sp of spans) {
+    const d = Math.abs(Number(sp?.start) - start);
+    if (Number.isFinite(d) && d < bestD) { bestD = d; best = sp; }
+  }
+  if (!best || bestD > 1.5) return "";          // 1.5초 안의 가장 가까운 문장
+  return normName(best?.name || "");
+}
+
 /* 문장별 지정 표에서 한 문장을 바꾼다(빈 값 = 지정 해제). */
+export function setSegmentSpan(spans = [], start = null, end = null, name = "", segMapKey = null) {
+  const out = (Array.isArray(spans) ? spans : []).filter((s) => {
+    if (segMapKey != null && String(s?.i) === String(segMapKey)) return false;
+    return Math.abs(Number(s?.start) - Number(start)) > 1.5;
+  });
+  const v = normName(name);
+  if (v && Number.isFinite(Number(start))) out.push({ i: segMapKey, start: Number(start), end: end == null ? null : Number(end), name: v });
+  out.sort((a, b) => Number(a.start) - Number(b.start));
+  return out;
+}
+
 export function setSegmentSpeaker(segMap = {}, index = 0, name = "") {
   const next = { ...(segMap || {}) };
   const key = String(index ?? "");

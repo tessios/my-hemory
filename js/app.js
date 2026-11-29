@@ -14,7 +14,7 @@ import {
   scheduleSlotOf, mutedAutoSlot, nextAutoAction,
   approxSecFromBytes, openPartGroups, matchedRecordForGroup,
   speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
-  setSegmentSpeaker, segmentNameOf,
+  setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue } from "./lifecycle.js";
@@ -1616,7 +1616,7 @@ function recordSpeakerMeta(data, base) {
   const local = raw && typeof raw === "object" ? (raw.names || raw) : null;   // 구형(평면) 호환
   const localAt = raw && raw.names ? String(raw.updated_at || "") : "";
   if (local && (!remoteAt || localAt >= remoteAt)) {
-    return { names: { ...(local || {}) }, segments: { ...((raw && raw.segments) || {}) }, updatedAt: localAt };
+    return { names: { ...(local || {}) }, segments: { ...((raw && raw.segments) || {}) }, spans: (raw && raw.spans) || [], updatedAt: localAt };
   }
   /* Drive 가 우리가 쓴 이름을 이미 갖고 있으면 기기 오버라이드는 할 일이 끝났다.
      (PATCH 직후 바로 지우면 동기화 경합에서 이름이 되돌아가 보였다 — 클로드 검토) */
@@ -1624,7 +1624,7 @@ function recordSpeakerMeta(data, base) {
     delete S.spkNames[base];
     store.speakerNamesSet(S.spkNames).catch(() => {});
   }
-  return { names: { ...(remoteNames || {}) }, segments: { ...(remoteSegs || {}) }, updatedAt: remoteAt };
+  return { names: { ...(remoteNames || {}) }, segments: { ...(remoteSegs || {}) }, spans: [], updatedAt: remoteAt };
 }
 
 /* 이름만 필요한 곳 호환 */
@@ -1638,9 +1638,11 @@ function spkText(rec, text) {
 }
 
 /* 레코드에 이름 표를 적용해 화면용 값(표시 이름·화자 목록)을 다시 만든다. */
-function applyNamesToRecord(rec, names, segMap = null) {
+function applyNamesToRecord(rec, names, segMap = null, spans = null, auto = null) {
   const segs = segMap == null ? (rec.segmentSpeakers || {}) : segMap;
-  const mapped = applySpeakerNames(rec.segments || [], names || {}, segs);
+  const sp = spans == null ? (rec.segmentSpans || []) : spans;
+  const au = auto == null ? (rec.speakerAuto || {}) : auto;
+  const mapped = applySpeakerNames(rec.segments || [], names || {}, segs, sp, au);
   rec.segments = mapped.segments;
   const list = [];
   for (const sp of rec.speakerLabels || []) {
@@ -1651,6 +1653,7 @@ function applyNamesToRecord(rec, names, segMap = null) {
   rec.speakers = list;
   rec.speakerNames = { ...(names || {}) };
   rec.segmentSpeakers = { ...(segs || {}) };
+  rec.segmentSpans = Array.isArray(sp) ? sp : [];
   rec.speakerLabels = speakerRows(mapped.segments, (rec.speakerLabels || []).map((r) => r.label), names || {});
   return rec;
 }
@@ -1703,7 +1706,8 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     folderName: fileMeta.folderName,
     engine: data.engine || null,
   };
-  return applyNamesToRecord(rec, names, spkMeta.segments);
+  return applyNamesToRecord(rec, names, spkMeta.segments, Array.isArray(data.segment_speaker_spans) ? data.segment_speaker_spans : [],
+                            (data.speaker_names_auto && typeof data.speaker_names_auto === "object") ? data.speaker_names_auto : {});
 }
 
 function pendingRecord(fileMeta, base) {
@@ -2521,25 +2525,30 @@ async function flushSpeakerNames() {
   }
 }
 
-async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().toISOString()) {
+async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().toISOString(), spans = null) {
   const text = await drive.getText(rec.fileId);
   const data = JSON.parse(text);
   const segMap = segs == null ? (rec.segmentSpeakers || {}) : segs;
   data.speaker_names = names || {};
   data.speaker_names_updated_at = updatedAt;
+  const spanList = spans == null ? (rec.segmentSpans || []) : spans;
   if (Object.keys(segMap || {}).length) {
     data.segment_speakers = segMap;                    // 문장별 지정(키 = 세그먼트 i)
     data.segment_speakers_updated_at = updatedAt;
+    data.segment_speaker_spans = spanList;             // 재전사로 i 가 밀려도 start 로 되찾는 열쇠
   } else if (data.segment_speakers) {
     delete data.segment_speakers;
     delete data.segment_speakers_updated_at;
+    delete data.segment_speaker_spans;
   }
   const mappedSegs = applySpeakerNames(rec.segments || [], names || {}, segMap || {}).segments;
-  data.speakers_named = applySpeakerNames(rec.segments || [], names || {}, segMap || {}).speakers;
+  data.speakers_named = applySpeakerNames(rec.segments || [], names || {}, segMap || {}, spanList).speakers;
   /* 맥이 목소리 색인(voiceprint)을 만들 수 있게 '이름 + 오디오 구간'을 남긴다.
      한 문장만 지정해도 그 구간이 들어가므로, 다음 녹음부터 같은 목소리를 자동으로 붙일 수 있다. */
+  /* 목소리 색인이 자동으로 붙인 이름(speakerAuto)은 학습에 넣지 않는다 —
+     자동 추정이 색인에 다시 학습되면 틀린 이름이 스스로 강화된다(클로드 검토). */
   data.speaker_assignments = mappedSegs
-    .filter((s) => s.speaker && !/^화자\s*\d*$/.test(s.speaker) && Number.isFinite(Number(s.start)))
+    .filter((s) => s.speaker && !s.speakerAuto && !/^화자\s*\d*$/.test(s.speaker) && Number.isFinite(Number(s.start)))
     .slice(0, 400)
     .map((s, n, arr) => {
       const start = Number(s.start) || 0;
@@ -2562,10 +2571,13 @@ async function renameSpeaker(rec, label, name, segIndex = null) {
   const segs = { ...(rec.segmentSpeakers || {}) };
   const nextNames = segIndex == null ? setSpeakerName(names, label || UNKNOWN_SPEAKER, name) : names;
   const nextSegs = segIndex == null ? segs : setSegmentSpeaker(segs, segIndex, name);
+  const seg = segIndex == null ? null : (rec.segments || []).find((x) => String(x.i) === String(segIndex));
+  const nextSpans = segIndex == null ? (rec.segmentSpans || [])
+    : setSegmentSpan(rec.segmentSpans || [], seg?.start ?? null, seg?.end ?? null, name, segIndex);
   const updatedAt = new Date().toISOString();
-  applyNamesToRecord(rec, nextNames, nextSegs);
+  applyNamesToRecord(rec, nextNames, nextSegs, nextSpans);
   reindex();
-  S.spkNames[base] = { names: nextNames, segments: nextSegs, updated_at: updatedAt };   // 기기 보관
+  S.spkNames[base] = { names: nextNames, segments: nextSegs, spans: nextSpans, updated_at: updatedAt };   // 기기 보관
   await store.putRecords([rec]).catch(() => {});
   await store.speakerNamesSet(S.spkNames).catch(() => {});
   renderTimeline();
@@ -2573,7 +2585,7 @@ async function renameSpeaker(rec, label, name, segIndex = null) {
   if (S.tab === "search") renderSearch();
   if (!rec.fileId || S.mode !== "live") return true;
   try {
-    await pushSpeakerNames(rec, nextNames, nextSegs, updatedAt);
+    await pushSpeakerNames(rec, nextNames, nextSegs, updatedAt, nextSpans);
     await store.putRecords([rec]).catch(() => {});
     toast(segIndex == null ? "화자 이름을 저장했습니다" : "이 문장의 화자를 저장했습니다", 2200);
     return true;

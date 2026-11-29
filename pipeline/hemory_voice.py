@@ -52,11 +52,17 @@ VOICEPRINT_FILE = "voiceprints.json"
 #   다른 녹음(같은 사람·다른 상황) 0.45~0.69. 다른 사람은 보통 0.2~0.45 로 갈린다.
 #   · 같은 녹음 안 클러스터링은 0.50 — 같은 사람을 쪼개지 않으면서 다른 사람은 나눈다.
 #   · 이름 자동 부여는 0.62 — 잘못 붙는 것보다 안 붙는 편이 낫다(앱에서 고칠 수 있으므로).
-MATCH_THRESHOLD = 0.62
-MATCH_MARGIN = 0.05          # 1등과 2등의 차이가 이보다 작으면 붙이지 않는다
+MATCH_THRESHOLD = 0.68       # 클러스터 '중심' 단위 실측 기준(클로드 검토: 창 단위와 스케일이 다르다)
+MATCH_MARGIN = 0.08          # 1등과 2등(또는 비교군)의 차이가 이보다 작으면 붙이지 않는다
+MIN_NAME_SEC = 15.0          # 이름을 붙이려면 그 화자의 말소리가 이만큼은 있어야 한다
+MIN_INDEX_RECORDS = 2        # 색인 자격: 서로 다른 기록 2개 이상
+MIN_INDEX_SEC = 30.0         # 색인 자격: 합계 30초 이상
+COHORT_MAX = 50              # 비교군(이름 없는 과거 클러스터 중심) 보관 수
 CLUSTER_THRESHOLD = 0.50     # 같은 녹음 안에서 같은 화자로 묶는 기준
 MIN_CLUSTER_SHARE = 0.06     # 전체 문장의 6% 미만 & 3문장 미만인 클러스터는 가장 가까운 큰 화자로 합친다
 MIN_SPAN_SEC = 1.0           # 너무 짧은 문장은 임베딩이 불안정 → 클러스터링에서 제외
+MIN_LEARN_SEC = 2.0          # 학습(색인 갱신)에 쓰는 최소 구간
+MIN_LEARN_TOTAL_SEC = 10.0   # 기록 하나가 색인에 기여하려면 그 이름으로 이만큼은 말했어야 한다
 MAX_ASSIGNMENTS = 400
 
 
@@ -252,6 +258,22 @@ class Embedder:
         return mfcc_embedding(wav)
 
 
+# ── 녹음 정규화 — 같은 방·같은 폰에서 공통으로 남는 채널 성분을 걷어낸다
+def center_vectors(vectors: list[np.ndarray]) -> list[np.ndarray]:
+    good = [i for i, v in enumerate(vectors) if v is not None and np.size(v)]
+    if len(good) < 3:
+        return [l2(v) if np.size(v) else v for v in vectors]
+    M = np.array([vectors[i] for i in good], dtype=np.float32)
+    mean = M.mean(axis=0)
+    out = []
+    for v in vectors:
+        if v is None or not np.size(v):
+            out.append(np.zeros(0, dtype=np.float32))
+        else:
+            out.append(l2(v - mean))
+    return out
+
+
 # ── 클러스터링 (같은 녹음 안에서 화자 나누기) ────────────────────────
 def cluster_embeddings(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD) -> list[int]:
     """그리디 중심 클러스터링 — 반환: 각 벡터의 클러스터 번호(0부터, 등장 순).
@@ -327,6 +349,70 @@ def empty_voiceprints(method: str) -> dict:
     return {"schema": "hemory.voiceprints.v1", "method": method, "updated_at": None, "people": {}}
 
 
+def upsert_sample(vp: dict, name: str, base: str, vecs: list[np.ndarray], sec: float = 0.0) -> dict:
+    """(이름, 기록) 단위 표본을 덮어쓴다 — 같은 기록을 여러 번 학습해도 결과가 같다(멱등).
+
+    EMA 와 달리 잘못 붙인 이름을 지우면(키 삭제) 색인에서 그대로 빠진다.
+    """
+    name = norm_name(name)
+    if not name or not base or not vecs:
+        return vp
+    good = [np.asarray(v, dtype=np.float32) for v in vecs if v is not None and np.size(v)]
+    if not good:
+        return vp
+    vec = l2(np.mean(good, axis=0))
+    people = vp.setdefault("people", {})
+    rec = people.setdefault(name, {"samples": {}})
+    rec.setdefault("samples", {})[base] = {
+        "v": [round(float(x), 6) for x in vec],
+        "sec": round(float(sec), 1),
+        "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    rec["updated_at"] = rec["samples"][base]["at"]
+    vp["updated_at"] = rec["updated_at"]
+    return vp
+
+
+def drop_sample(vp: dict, base: str) -> int:
+    """기록이 지워지거나 이름을 고쳤을 때 그 기록의 표본을 모두 뺀다."""
+    n = 0
+    for rec in (vp.get("people") or {}).values():
+        if base in (rec.get("samples") or {}):
+            rec["samples"].pop(base, None)
+            n += 1
+    return n
+
+
+def prototype(rec: dict, k: int = 20, keep: float = 0.5) -> np.ndarray | None:
+    """최근 k개 표본 → 평균 방향에서 많이 벗어난 표본 제외 → 길이 가중 평균(단위 벡터)."""
+    samples = list((rec.get("samples") or {}).values())[-k:]
+    if not samples:
+        return None
+    V = np.array([np.asarray(s["v"], dtype=np.float32) for s in samples])
+    if V.size == 0:
+        return None
+    w = np.array([min(float(s.get("sec") or 1.0), 60.0) for s in samples], dtype=np.float32)
+    c = l2(V.mean(axis=0))
+    m = (V @ c) >= keep
+    if m.sum() == 0:
+        return None
+    return l2((V[m] * w[m, None]).sum(axis=0))
+
+
+def index_ready(rec: dict) -> bool:
+    """자동 이름 후보 자격 — 서로 다른 기록 2개 이상, 합계 30초 이상."""
+    samples = rec.get("samples") or {}
+    return len(samples) >= MIN_INDEX_RECORDS and sum(float(s.get("sec") or 0) for s in samples.values()) >= MIN_INDEX_SEC
+
+
+def norm_name(s: str) -> str:
+    try:
+        import unicodedata
+        return " ".join(str(s or "").normalize("NFC").split())
+    except Exception:
+        return " ".join(str(s or "").split())
+
+
 def update_voiceprint(vp: dict, name: str, vecs: list[np.ndarray], sources: list[str] | None = None,
                       alpha: float = 0.35) -> dict:
     """이름 하나의 색인을 갱신 — 기존 벡터와 새 벡터를 가중 평균(새 것 35%)."""
@@ -354,26 +440,50 @@ def update_voiceprint(vp: dict, name: str, vecs: list[np.ndarray], sources: list
 
 
 def match_names(centroids: dict[int, np.ndarray], vp: dict, threshold: float = MATCH_THRESHOLD,
-                margin: float = MATCH_MARGIN) -> dict[int, tuple[str, float]]:
-    """클러스터 중심 → (이름, 유사도). 임계값·여유를 못 넘으면 넣지 않는다."""
+                margin: float = MATCH_MARGIN, sec_by_cluster: dict[int, float] | None = None,
+                cohort: list[np.ndarray] | None = None) -> dict[int, tuple[str, float]]:
+    """클러스터 중심 → (이름, 유사도). 한 녹음 안에서 이름은 1:1, 애매하면 붙이지 않는다.
+
+    · 색인 자격(기록 2개·30초)을 못 채운 이름은 후보에서 뺀다.
+    · 2등(다른 이름)과 '비교군'(이름 없는 과거 클러스터)보다 margin 이상 앞서야 한다.
+      색인에 사람이 한 명뿐일 때 margin 이 무의미해지는 구멍을 비교군이 막는다.
+    · 그 화자의 말소리가 MIN_NAME_SEC 미만이면 붙이지 않는다.
+    """
     out: dict[int, tuple[str, float]] = {}
     people = (vp or {}).get("people") or {}
-    if not people:
-        return out
-    for lab, c in centroids.items():
-        scored = []
-        for name, rec in people.items():
-            vec = rec.get("vec") or []
-            if len(vec) != len(c):
-                continue
-            scored.append((cosine(c, vec), name))
-        if not scored:
+    protos = {}
+    for name, rec in people.items():
+        if not index_ready(rec):
             continue
-        scored.sort(reverse=True)
-        best_sim, best_name = scored[0]
-        second = scored[1][0] if len(scored) > 1 else -1.0
-        if best_sim >= threshold and (best_sim - second) >= margin:
-            out[lab] = (best_name, round(best_sim, 4))
+        v = prototype(rec)
+        if v is not None:
+            protos[name] = v
+    if not protos:
+        return out
+    sec_by_cluster = sec_by_cluster or {}
+    cand = []
+    for lab, c in centroids.items():
+        for name, pv in protos.items():
+            if len(pv) != len(c):
+                continue
+            cand.append((cosine(c, pv), lab, name))
+    cand.sort(reverse=True)
+    used_c, used_n = set(), set()
+    for score, lab, name in cand:
+        if lab in used_c or name in used_n:
+            continue
+        if score < threshold:
+            continue
+        if sec_by_cluster and sec_by_cluster.get(lab, 0.0) < MIN_NAME_SEC:
+            continue
+        rivals = [cosine(centroids[lab], pv) for nm, pv in protos.items() if nm != name]
+        rivals += [cosine(centroids[lab], q) for q in (cohort or [])]
+        second = max(rivals) if rivals else -1.0
+        if score - second < margin:
+            continue
+        out[lab] = (name, round(score, 4))
+        used_c.add(lab)
+        used_n.add(name)
     return out
 
 
@@ -451,20 +561,29 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
         except Exception:
             continue
         per_name: dict[str, list[np.ndarray]] = {}
+        sec_by_name: dict[str, float] = {}
         for a in assigns[:MAX_ASSIGNMENTS]:
             try:
                 span = slice_span(wav, a.get("start", 0), a.get("end"))
             except Exception:
                 continue
-            if span.size < MIN_SPAN_SEC * SAMPLE_RATE:
+            if span.size < MIN_LEARN_SEC * SAMPLE_RATE:      # 2초 미만은 학습 제외(클로드 검토)
                 continue
             vec = embedder.embed(span)
             if vec.size:
-                per_name.setdefault(str(a.get("name") or "").strip(), []).append(vec)
+                nm = norm_name(a.get("name"))
+                per_name.setdefault(nm, []).append(vec)
+                sec_by_name[nm] = sec_by_name.get(nm, 0.0) + span.size / SAMPLE_RATE
         if not per_name:
             continue
+        learned_any = False
         for name, vecs in per_name.items():
-            update_voiceprint(vp, name, vecs, [base])
+            if not name or sec_by_name.get(name, 0.0) < MIN_LEARN_TOTAL_SEC:   # 기록당 합계 10초
+                continue
+            upsert_sample(vp, name, base, vecs, sec_by_name.get(name, 0.0))
+            learned_any = True
+        if not learned_any:
+            continue
         learned += 1
         data["_voiceprint_learned_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         try:
@@ -504,9 +623,19 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
             continue
         vecs.append(embedder.embed(span))
         idxs.append(i)
+    vecs = center_vectors(vecs)                       # 같은 방·같은 폰 성분 제거
     labels = merge_small_clusters(vecs, cluster_embeddings(vecs))
     centroids = cluster_centroids(vecs, labels)
-    matched = match_names(centroids, vp, threshold=threshold)
+    sec_by_cluster: dict[int, float] = {}
+    for i, lab in zip(idxs, labels):
+        if lab < 0:
+            continue
+        seg = segs[i]
+        try:
+            sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
+        except Exception:
+            sec_by_cluster[lab] = sec_by_cluster.get(lab, 0.0) + 2.0
+    matched = match_names(centroids, vp, threshold=threshold, sec_by_cluster=sec_by_cluster)
     names = {lab: name for lab, (name, _sim) in matched.items()}
     out_segs = []
     last_lab = None
@@ -528,6 +657,8 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
         "speaker_names": speaker_names,
         "clusters": {str(k): len([1 for l in labels if l == k]) for k in centroids},
         "matched": {label_for_cluster(k): v[0] for k, v in matched.items()},
+        "matched_score": {label_for_cluster(k): v[1] for k, v in matched.items()},
+        "centroids": {label_for_cluster(k): [round(float(x), 5) for x in c] for k, c in centroids.items()},
         "method": embedder.name,
     }
 
@@ -542,10 +673,17 @@ def self_test() -> int:
     labels = cluster_embeddings([a, b, c], threshold=0.6)
     assert labels[0] == labels[1] != labels[2], f"클러스터링 실패: {labels}"
     vp = empty_voiceprints("test")
-    update_voiceprint(vp, "김윤찬", [a, b])
-    m = match_names({0: a, 1: c}, vp, threshold=0.9)
+    upsert_sample(vp, "김윤찬", "rec-1", [a, b], sec=30)
+    upsert_sample(vp, "김윤찬", "rec-2", [a], sec=20)
+    assert index_ready(vp["people"]["김윤찬"]), "색인 자격(기록 2개·30초)"
+    m = match_names({0: a, 1: c}, vp, threshold=0.9, sec_by_cluster={0: 30, 1: 30})
     assert 0 in m and m[0][0] == "김윤찬", f"이름 매칭 실패: {m}"
     assert 1 not in m, "다른 목소리에 이름이 붙으면 안 된다"
+    # 멱등: 같은 기록을 두 번 학습해도 표본은 하나
+    upsert_sample(vp, "김윤찬", "rec-1", [a], sec=30)
+    assert len(vp["people"]["김윤찬"]["samples"]) == 2
+    drop_sample(vp, "rec-1")
+    assert "rec-1" not in vp["people"]["김윤찬"]["samples"]
     # 짧은 문장은 앞 문장 화자를 이어 받는다
     segs = [{"i": 0, "start": 0, "end": 2, "text": "a"}, {"i": 1, "start": 2, "end": 2.3, "text": "b"}]
     wav = np.concatenate([np.ones(SAMPLE_RATE * 2, dtype=np.float32) * 0.1, np.zeros(int(0.3 * SAMPLE_RATE), dtype=np.float32)])

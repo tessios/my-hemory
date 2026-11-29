@@ -883,6 +883,18 @@ def _tidy_duplicate(be, item: dict, cfg: dict, month) -> str:
         return f"정리 실패({e})"
 
 
+def _inputs_hash(rec: dict) -> str:
+    """다시 처리 루프 방지 — 같은 입력(오디오 크기·문장 시각·색인 제안)이면 다음에 쓰지 않는다."""
+    import hashlib
+    h = hashlib.sha1()
+    h.update(str((rec.get("audio") or {}).get("size", 0)).encode())
+    h.update(str(len(rec.get("segments") or [])).encode())
+    for s in (rec.get("segments") or [])[:400]:
+        h.update(f"{s.get('start')}:{(s.get('speaker') or '')}".encode())
+    h.update(json.dumps(rec.get("speaker_names_auto") or {}, sort_keys=True, ensure_ascii=False).encode())
+    return h.hexdigest()[:16]
+
+
 def _keep_user_speakers(rec: dict, prev: dict | None) -> dict:
     """전사·요약을 다시 써도 사용자가 붙인 화자 이름/문장 지정은 지우지 않는다.
 
@@ -897,6 +909,9 @@ def _keep_user_speakers(rec: dict, prev: dict | None) -> dict:
         if k in prev and k not in rec:
             rec[k] = prev[k]
     return rec
+
+
+_AUTO_NAMES: dict = {}     # 방금 처리한 기록의 자동 이름 제안(라벨 → {name, score})
 
 
 def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
@@ -922,8 +937,11 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
         if i < len(segs):
             segs[i]["speaker"] = s.get("speaker", "")
     names = res.get("matched") or {}
+    scores = res.get("matched_score") or {}
+    _AUTO_NAMES.clear()
+    _AUTO_NAMES.update({lab: {"name": nm, "score": scores.get(lab)} for lab, nm in names.items()})
     auto_named = ", ".join(f"{lab}→{nm}" for lab, nm in names.items())
-    return f"{emb.name} · 클러스터 {len(res.get('clusters') or {})}개" + (f" · 이름 자동 {auto_named}" if auto_named else "")
+    return f"{emb.name} · 클러스터 {len(res.get('clusters') or {})}개" + (f" · 이름 제안 {auto_named}" if auto_named else "")
 
 
 def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = False) -> str | None:
@@ -1012,6 +1030,10 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
     except Exception:
         prev = None
     rec = _keep_user_speakers(rec, prev)
+    if _AUTO_NAMES and not (rec.get("speaker_names") or {}):
+        rec["speaker_names_auto"] = dict(_AUTO_NAMES)
+        rec["speaker_names_auto_at"] = now_local().isoformat(timespec="seconds")
+    rec["processed_inputs_hash"] = _inputs_hash(rec)
     be.write_json(month, f"{item['base']}.json", rec)
     log(f"  · 저장: {rec['title']} [{rec['type']}] {rec['duration_sec']}초")
 

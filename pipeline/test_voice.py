@@ -40,12 +40,45 @@ class TestVoice(unittest.TestCase):
         self.assertEqual(labels[1], -1)
 
     def test_voiceprint_update_and_match(self):
+        # 색인 자격(기록 2개·30초)을 채워야 자동 이름 후보가 된다
         vp = hv.empty_voiceprints("test")
-        hv.update_voiceprint(vp, "김윤찬", [vec(1), vec(1, noise=0.05)])
-        hit = hv.match_names({0: vec(1, noise=0.08), 1: vec(9)}, vp, threshold=0.85)
+        hv.upsert_sample(vp, "김윤찬", "rec-1", [vec(1), vec(1, noise=0.05)], sec=30)
+        hv.upsert_sample(vp, "김윤찬", "rec-2", [vec(1, noise=0.02)], sec=20)
+        self.assertTrue(hv.index_ready(vp["people"]["김윤찬"]))
+        hit = hv.match_names({0: vec(1, noise=0.08), 1: vec(9)}, vp, threshold=0.85, sec_by_cluster={0: 30, 1: 30})
         self.assertIn(0, hit)
         self.assertEqual(hit[0][0], "김윤찬")
         self.assertNotIn(1, hit)
+
+    def test_index_needs_two_records(self):
+        vp = hv.empty_voiceprints("test")
+        hv.upsert_sample(vp, "손님", "rec-1", [vec(3)], sec=60)
+        self.assertFalse(hv.index_ready(vp["people"]["손님"]), "한 번 나온 목소리로는 자동 이름을 붙이지 않는다")
+        hit = hv.match_names({0: vec(3)}, vp, threshold=0.5, sec_by_cluster={0: 60})
+        self.assertEqual(hit, {})
+
+    def test_short_speaker_not_named(self):
+        vp = hv.empty_voiceprints("test")
+        hv.upsert_sample(vp, "김윤찬", "r1", [vec(1)], sec=30)
+        hv.upsert_sample(vp, "김윤찬", "r2", [vec(1)], sec=30)
+        hit = hv.match_names({0: vec(1)}, vp, threshold=0.5, sec_by_cluster={0: 5})
+        self.assertEqual(hit, {}, "5초짜리 화자에게는 이름을 붙이지 않는다")
+
+    def test_names_are_one_to_one(self):
+        vp = hv.empty_voiceprints("test")
+        hv.upsert_sample(vp, "김윤찬", "r1", [vec(1)], sec=30)
+        hv.upsert_sample(vp, "김윤찬", "r2", [vec(1)], sec=30)
+        hit = hv.match_names({0: vec(1), 1: vec(1, noise=0.01)}, vp, threshold=0.5,
+                             sec_by_cluster={0: 30, 1: 30})
+        self.assertEqual(len(hit), 1, "같은 녹음에서 한 이름은 한 화자에게만")
+
+    def test_center_vectors_removes_common_component(self):
+        base = vec(5)
+        E = [hv.l2(base + vec(i, noise=0.05)) for i in range(6)]
+        C = hv.center_vectors(E)
+        self.assertTrue(all(abs(float(np.linalg.norm(v)) - 1.0) < 1e-4 for v in C))
+        # 공통 성분을 뺐으므로 같은 무리에 속한 벡터들의 평균은 거의 0 에 가까워야 한다
+        self.assertLess(abs(float(np.mean([float(v @ C[0]) for v in C]))), 0.6)
 
     def test_match_needs_margin(self):
         vp = hv.empty_voiceprints("test")
