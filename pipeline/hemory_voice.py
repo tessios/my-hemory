@@ -201,13 +201,31 @@ class Embedder:
             import sherpa_onnx  # type: ignore
             cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(self.model_path))
             self._ext = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
-            if not self._ext.is_ready:
+            # 실제로 한 번 돌려 봐야 한다 — 2.0.x 는 compute(), 1.x 는 compute_embedding() 이다.
+            probe = self._sherpa_embed(np.sin(np.arange(SAMPLE_RATE) * 0.05).astype(np.float32) * 0.3)
+            if probe.size == 0:
                 self._ext = None
                 return False
             return True
         except Exception:
             self._ext = None
             return False
+
+    def _sherpa_embed(self, wav: np.ndarray) -> np.ndarray:
+        """sherpa-onnx 화자 임베딩(버전별 API 차이 흡수)."""
+        if self._ext is None:
+            return np.zeros(0, dtype=np.float32)
+        try:
+            stream = self._ext.create_stream()
+            stream.accept_waveform(SAMPLE_RATE, np.ascontiguousarray(wav, dtype=np.float32))
+            stream.input_finished()
+            fn = getattr(self._ext, "compute", None) or getattr(self._ext, "compute_embedding", None)
+            if fn is None:
+                return np.zeros(0, dtype=np.float32)
+            v = np.asarray(fn(stream), dtype=np.float32)
+            return l2(v) if v.size else np.zeros(0, dtype=np.float32)
+        except Exception:
+            return np.zeros(0, dtype=np.float32)
 
     @property
     def name(self) -> str:
@@ -217,15 +235,9 @@ class Embedder:
         if wav.size < int(0.3 * SAMPLE_RATE):
             return np.zeros(0, dtype=np.float32)
         if self._ext is not None:
-            try:
-                stream = self._ext.create_stream()
-                stream.accept_waveform(SAMPLE_RATE, np.asarray(wav, dtype=np.float32))
-                stream.input_finished()
-                v = np.asarray(self._ext.compute_embedding(stream), dtype=np.float32)
-                if v.size:
-                    return l2(v)
-            except Exception:
-                pass
+            v = self._sherpa_embed(wav)
+            if v.size:
+                return v
         if self._enc is not None:
             try:
                 from resemblyzer import preprocess_wav  # type: ignore
