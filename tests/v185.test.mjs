@@ -69,6 +69,11 @@ test("앱: 목소리 색인 '제안' 이름은 인물 탭에서 확정된 사람
   assert.match(appSrc, /const autoOnly = new Set/);
 });
 
+test("앱: 화자 이름 시트가 제안 이름을 미리 채운다(U5 최소판)", () => {
+  assert.match(appSrc, /const autoFor = \(lb\)/);
+  assert.match(appSrc, /목소리 색인 제안/);
+});
+
 test("버전은 1.8.5", () => {
   assert.equal(ver.version, "1.8.5");
 });

@@ -2456,9 +2456,14 @@ function openDetail(rec, opts = {}) {
 function openSpeakerNameSheet(rec, label, { segIndex = null, segStart = null } = {}) {
   const perSeg = segIndex != null;
   const key = label || UNKNOWN_SPEAKER;
+  /* v1.8.5: 목소리 색인이 제안한 이름이 있으면 입력칸에 미리 채워 둔다 —
+     사용자가 [저장]만 눌러 확정하면 그 순간 실제 이름이 되어 색인 학습 재료가 된다(클로드 검토 U5의 최소판). */
+  const autoFor = (lb) => ((rec.segments || []).find((x) => x.speakerAuto && (x.speakerLabel || "") === (lb || "")) || {}).speaker || "";
+  const segRow = perSeg ? ((rec.segments || []).find((x) => String(x.i) === String(segIndex)) || null) : null;
+  const autoCur = perSeg ? (segRow && segRow.speakerAuto ? (segRow.speaker || "") : "") : autoFor(label);
   const cur = perSeg
-    ? ((rec.segmentSpeakers || {})[String(segIndex)] || "")
-    : ((rec.speakerNames || {})[key] || "");
+    ? ((rec.segmentSpeakers || {})[String(segIndex)] || autoCur)
+    : ((rec.speakerNames || {})[key] || autoCur);
   const count = (rec.speakerLabels || []).find((r) => (r.label || "") === label)?.count || 0;
   const seg = (rec.segments || []).find((x) => String(x.i) === String(segIndex));
   const segText = seg ? String(seg.text || "").slice(0, 40) : "";
@@ -2467,7 +2472,7 @@ function openSpeakerNameSheet(rec, label, { segIndex = null, segStart = null } =
   const labels = (rec.speakerLabels || []).map((r) => r.label).filter(Boolean);
   const head = perSeg
     ? `<span>${segStart != null ? fmtClock(segStart) + " · " : ""}${esc(segText)}${segText.length >= 40 ? "…" : ""}</span>`
-    : `<span>${esc(label || "화자 미확인")}${count ? ` · 문장 ${count}개` : ""}</span><span style="margin-left:auto">${label ? "이 화자 전체" : "이 녹음 전체를 한 사람으로"}</span>`;
+    : `<span>${esc(label || "화자 미확인")}${count ? ` · 문장 ${count}개` : ""}${autoCur ? ` · 목소리 색인 제안 “${esc(autoCur)}”` : ""}</span><span style="margin-left:auto">${label ? "이 화자 전체" : "이 녹음 전체를 한 사람으로"}</span>`;
   const sheet = openSheet({
     title: perSeg ? "이 문장의 화자" : "화자 이름",
     sub: head,
