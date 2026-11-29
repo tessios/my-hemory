@@ -221,3 +221,41 @@ launchctl print gui/$(id -u)/com.hemory.pipeline | grep -E "state|pid"
   `sudo pmset -a sleep 0` 또는 `caffeinate -s` 를 함께 둔다. (디스플레이는 꺼져도 됨 — `displaysleep 0` 은 취향)
 - **전사 속도가 진짜 병목**: medium/CPU(int8) 실측으로 실시간의 0.5~1배다. 1,100초 회의는 여전히 10~17분 걸린다.
   체감 준실시간은 `small`/`base` 모델이나 `whisper_device: "mps"`(Apple Silicon, 로그가 2배 이상 빠르다고 권고)로 바꿔야 한다.
+
+## 9. 목소리 색인 — 화자 자동 구분·이름 (2026-11-29 추가)
+
+David님 지시: "화자를 지정하면 비슷한 목소리는 색인돼서 다음부터 자동으로 들어가야지 여러명이라도".
+
+### 무엇을 하는가
+1. 전사 직후 세그먼트마다 **화자 임베딩**을 뽑아 클러스터링 → `화자 미확인` 대신 `화자 1·2·3…`.
+2. `_state/voiceprints.json`(이름별 목소리 벡터)과 코사인 유사도로 비교해 **실제 이름을 자동 부여**
+   (`speaker_names` 에 `화자 1 → 김윤찬` 처럼 남는다).
+3. 앱에서 이름을 붙인 기록의 `speaker_assignments`(이름 + start~end 구간)를 읽어 색인을 **갱신**한다.
+   한 문장만 지정해도 그 구간으로 학습한다. 감시 모드에서 기본 10분마다 자동 실행.
+
+### 임베딩
+- `pipeline/hemory_voice.py` — **sherpa-onnx + CAM++ ONNX**(192차원) 우선.
+  모델: `pipeline/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` (28MB)
+  받는 곳: `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/`
+- 없으면 `resemblyzer`, 그것도 없으면 numpy MFCC(같은 녹음 안 구분용). 색인에는 `method` 를 함께 저장하고 같은 방법끼리만 비교한다.
+- 맥(Python 3.14)에서는 torch/resemblyzer 휠이 없어 **sherpa-onnx 경로가 기본**이다(실측 2.0.3).
+
+### 임계값 (맥 실측 2026-11-29)
+| 값 | 기본 | 뜻 |
+|---|---|---|
+| `cluster_threshold` | 0.50 | 같은 녹음 안에서 같은 화자로 묶는 기준 |
+| `match_threshold` | 0.62 | 색인과 비교해 이름을 붙이는 기준(1·2등 차이 0.05 이상 필요) |
+| `MIN_CLUSTER_SHARE` | 0.06 | 전체 6%·3문장 미만 클러스터는 가장 가까운 화자로 병합(과분할 방지) |
+
+### 명령
+```
+python3 hemory_pipeline.py --harvest-voice      # 앱 지정으로 색인 갱신(수동)
+python3 hemory_voice.py --report                # 색인 현황
+python3 hemory_voice.py --self-test             # 모델 없이 로직만 검사
+python3 pipeline/test_voice.py                  # 단위 테스트 11건
+```
+
+### 실측
+- 1,801초 녹음 → 클러스터 1 · 1,205초 → 3 · 1,203초 → 3 · 1,184초 → 1
+- 380문장 기록에 `_apply_voice` 적용: `sherpa · 클러스터 4개`, 문장별 화자가 번갈아 붙음(0.3초)
+- 같은 사람 10초 창 유사도 0.51~0.88(평균 0.69), 다른 녹음끼리 0.45~0.69 → 임계값 근거

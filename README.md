@@ -25,7 +25,7 @@ index.html  app.css  manifest.webmanifest  sw.js
 js/         config.js drive.js store.js search.js qa.js record.js flip.js lifecycle.js pure.js util.js app.js
 icons/      iOS 홈 화면 아이콘(180/192/512/maskable)
 demo/       가상 데모 데이터 (실사용 데이터 아님)
-pipeline/   맥 전사·요약 (Python, 표준 라이브러리 + faster-whisper). 자동 삭제 없음 — 녹음은 직접 지울 때만 지워집니다
+pipeline/   맥 전사·요약·목소리 색인(화자 자동 구분·이름) (Python + faster-whisper + sherpa-onnx). 자동 삭제 없음
 docs/       Hemory 분석 · OAuth 설정 · 아이폰 사용법 · 맥 파이프라인
 ```
 
