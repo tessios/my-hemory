@@ -883,6 +883,22 @@ def _tidy_duplicate(be, item: dict, cfg: dict, month) -> str:
         return f"정리 실패({e})"
 
 
+def _keep_user_speakers(rec: dict, prev: dict | None) -> dict:
+    """전사·요약을 다시 써도 사용자가 붙인 화자 이름/문장 지정은 지우지 않는다.
+
+    speaker_names·segment_speakers·speaker_assignments 는 앱이 쓰는 값이고,
+    파이프라인은 라벨(화자 1…)만 만든다. 다시 처리했다고 사용자의 이름이 사라지면 안 된다.
+    """
+    if not prev:
+        return rec
+    for k in ("speaker_names", "speaker_names_updated_at", "segment_speakers",
+              "segment_speakers_updated_at", "speaker_assignments",
+              "speaker_assignments_updated_at", "_voiceprint_learned_at"):
+        if k in prev and k not in rec:
+            rec[k] = prev[k]
+    return rec
+
+
 def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
     """전사 세그먼트에 목소리 색인을 적용한다(segments 의 speaker 를 채운다). 반환: 로그 문구."""
     import tempfile
@@ -990,6 +1006,12 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
         type_hint = m.group(1)
 
     rec = build_record(item, segs, info, summary, diar, type_hint, started, len(data))
+    prev = None
+    try:
+        prev = be.existing_json(month, item["base"])
+    except Exception:
+        prev = None
+    rec = _keep_user_speakers(rec, prev)
     be.write_json(month, f"{item['base']}.json", rec)
     log(f"  · 저장: {rec['title']} [{rec['type']}] {rec['duration_sec']}초")
 
@@ -1236,6 +1258,7 @@ def resummarize(be, cfg: dict, since: dt.date | None = None, until: dt.date | No
             rec = _read_json_item(be, folder, item)
             if not rec or not needs_summary(rec):
                 continue
+            prev_rec = json.loads(json.dumps(rec))      # 사용자 화자 이름 보존용 원본
             segs = rec.get("segments") or []
             if not segs:
                 log(f"  · 문장이 없어 건너뜀: {item['name']}")
@@ -1281,6 +1304,7 @@ def resummarize(be, cfg: dict, since: dt.date | None = None, until: dt.date | No
                 rec.setdefault("engine", {})["diarization"] = diar
             rec.setdefault("engine", {})["summary"] = cfg_model()
             rec["resummarized_at"] = now_local().isoformat(timespec="seconds")
+            rec = _keep_user_speakers(rec, prev_rec)
             try:
                 be.write_json(folder, item["name"], rec)
             except Exception as e:
