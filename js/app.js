@@ -4091,8 +4091,10 @@ function openRecoverySheet(cands, meta) {
     const start = groupStartMs(g, meta);
     const isCur = meta && meta.id === g.key;
     return `<div class="del-row rc-row" data-key="${esc(g.key)}">
-      <span class="dr-t">${esc(fmtDay(safeIso(start)))} ${esc(fmtTime(safeIso(start)))}</span>
-      <span class="dr-n">${esc(groupTitle(g, meta))} · 약 ${fmtClock(approxSecFromBytes(g.bytes))}${(g.parts || []).length > 1 ? ` · ${g.parts.length}청크` : ""}${isCur ? " · 진행 중" : ""}</span>
+      <span class="rc-info">
+        <span class="dr-t">${esc(fmtDay(safeIso(start)))} ${esc(fmtTime(safeIso(start)))}</span>
+        <span class="dr-n">${esc(groupTitle(g, meta))} · 약 ${fmtClock(approxSecFromBytes(g.bytes))}${(g.parts || []).length > 1 ? ` · ${g.parts.length}청크` : ""}${isCur ? " · 진행 중" : ""}</span>
+      </span>
       <span class="rc-act"><button class="db-btn" data-ok="${esc(g.key)}">복구</button><button class="db-btn" data-no="${esc(g.key)}">버리기</button></span>
     </div>`;
   };
@@ -4100,8 +4102,10 @@ function openRecoverySheet(cands, meta) {
     title: "미저장 녹음",
     sub: `${cands.length}건 · 기기에만 남아 있는 녹음입니다`,
     body: `<div class="del-list">${cands.map(row).join("")}</div>
-      <p class="note" style="margin-top:12px">복구하면 원래 녹음한 날짜·시각으로 타임라인에 들어갑니다. 이미 저장된 녹음이면 올리지 않고 정리합니다.</p>
-      <button class="btn btn-ghost btn-block" id="rec-all-no" style="margin-top:8px">모두 버리기</button>`,
+      <div style="padding:10px 16px 0">
+        <p class="note" style="margin:0">복구하면 원래 녹음한 날짜·시각으로 타임라인에 들어갑니다. 이미 저장된 녹음이면 올리지 않고 정리합니다.</p>
+        <button class="btn btn-ghost btn-block" id="rec-all-no" style="margin-top:10px">모두 버리기</button>
+      </div>`,
     tall: true,
   });
   const work = async (key, fn) => {

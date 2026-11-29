@@ -175,7 +175,7 @@ test("v1.7.0 배포 시점의 버전 표기 형식은 그대로다(이후 버전
   assert.match(swSrc, new RegExp(`hemory-v${versionJson.version.replace(/\./g, "\\.")}`));
   assert.match(indexSrc, new RegExp(`app\\.css\\?v=${versionJson.version.replace(/\./g, "\\.")}`));
   assert.match(indexSrc, new RegExp(`js/app\\.js\\?v=${versionJson.version.replace(/\./g, "\\.")}`));
-  assert.match(readme, /\*\*v1\.[78]\.0\*\*/);
+  assert.match(readme, /\*\*v1\.[78]\.\d\*\*/);
 });
 
 /* ── ② 실제 모듈 동작 — getUserMedia 중복 호출·허용 기억 ─────────────────
