@@ -4,7 +4,7 @@ import { drive, AuthError } from "./drive.js";
 import { store } from "./store.js";
 import { buildIndex, search as doSearch, evidence, keywords, highlight } from "./search.js";
 import { ask as askGemini, transcribe as geminiTranscribe, hasGemini } from "./qa.js";
-import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, acquireMic, releaseMic, reopenMic, micStatus, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead } from "./record.js";
+import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, acquireMic, releaseMic, reopenMic, micStatus, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead, micHeld } from "./record.js";
 import { FlipWatcher } from "./flip.js";
 import { flipBootPlan, resumePlan, RESUME_GAP_MS } from "./flow.js";
 import {
@@ -1395,9 +1395,9 @@ function bindGlobal() {
     if (document.visibilityState === "hidden") {
       rescueRecording("hidden");
       markBackgrounded();          // 스트림은 그대로 들고 간다(대여 유지)
-      if (vp.seg) stopVoicePreview();   // 화면 잠금·앱 전환에서 미리듣기가 남지 않게(v1.9)
+      stopVoicePreview();               // 화면 잠금·앱 전환에서 미리듣기가 남지 않게(v1.9)
       vpReleaseBuffer();                // 떠날 때 디코딩 버퍼(수십 MB)도 놓는다(v1.9.2)
-      vpSleep();                        // 오디오 하드웨어·세션도 놓는다(배터리·녹음 세션 보호)
+      vpSleep(true);                    // 오디오 하드웨어·세션도 바로 놓는다(배터리·녹음 세션 보호)
     } else {
       renderAutoBar(); resumeConnection();
       scheduleResume();
@@ -2753,7 +2753,8 @@ let _vpToken = 0;
 let _vpGen = 0;                        // 버퍼를 놓을 때마다 +1 — 늦게 끝난 디코딩이 되살리지 않게
 const _vpDecoding = new Map();         // audioId → Promise<AudioBuffer> (동시 디코딩 방지)
 let _vpSessionOn = false;
-let _vpDebug = false;
+let _vpSuspendT = null;            // suspend 예약(연달아 누를 때 경쟁 방지)
+let _vpDebug = (() => { try { return localStorage.getItem("hemory.vpdebug") === "1"; } catch { return false; } })();
 let _vpTaps = 0;
 const VP_PLAY_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" style="margin-left:1px"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>';
 const VP_PAUSE_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>';
@@ -2823,9 +2824,15 @@ function vpEl() { return vp.el || (vp.el = new Audio()); }
 
 /* 무음 스위치가 켜져 있어도 Web Audio 가 들리게 (Safari 16.4+ 의 audio session API)
    · 이미 그 상태면 건드리지 않는다 — 녹음 중(record.js 는 "play-and-record")에 덮어쓰지 않기 위해서 */
+function vpMicBusy() {
+  /* 엎어 녹음 대기(keepMic)처럼 마이크 스트림을 들고 있는 동안에는 세션을 건드리지 않는다 —
+     "playback" 으로 바꾸면 마이크가 끊기거나 소리가 수화부로 갈 수 있다(클로드 검토) */
+  try { return micHeld() || !recorderIdle(); } catch { return false; }
+}
 function vpAudioSession(on) {
   if (on === _vpSessionOn) return;
   _vpSessionOn = on;
+  if (vpMicBusy()) { vpLog(`세션 ${on ? "playback" : "auto"} 생략 · 마이크 사용 중`); return; }
   try { if (navigator.audioSession) navigator.audioSession.type = on ? "playback" : "auto"; } catch {}
 }
 
@@ -2838,10 +2845,11 @@ function vpContext() {
   return vp.ctx;
 }
 
-/* 제스처 안에서(첫 await 전에) 부른다 — suspended 뿐 아니라 iOS 'interrupted' 도 깨운다 */
+/* 제스처 안에서(첫 await 전에) 부른다 — suspended 뿐 아니라 iOS 'interrupted' 도 깨운다.
+   running 이어도 resume() 을 부른다(대기 중인 suspend 를 확실히 뒤집는다). */
 function vpWake(ctx, ms = 1500) {
+  clearTimeout(_vpSuspendT); _vpSuspendT = null;
   if (!ctx || ctx.state === "closed") return Promise.resolve(false);
-  if (ctx.state === "running") return Promise.resolve(true);
   let p = null;
   try { p = ctx.resume(); } catch {}
   return Promise.race([
@@ -2850,20 +2858,34 @@ function vpWake(ctx, ms = 1500) {
   ]).then(() => ctx.state === "running");
 }
 
-/* 소리가 끝났을 때 — 하드웨어·배터리를 놓고 세션을 되돌린다 */
-function vpSleep() {
-  const c = vp.ctx;
-  if (c && c.state === "running" && !vp.src) { try { c.suspend().catch(() => {}); } catch {} }
+/* 소리가 끝났을 때 — 하드웨어·배터리를 놓고 세션을 되돌린다.
+   suspend 는 비동기라 곧바로 다시 누르면 경쟁이 생긴다 → 2.5초 뒤에 재우고, 재생 시작이
+   예약을 취소한다(연달아 비교할 때 '가끔 무반응' 방지, 클로드 검토) */
+function vpSleep(now = false) {
   vpAudioSession(false);
+  clearTimeout(_vpSuspendT);
+  const go = () => {
+    _vpSuspendT = null;
+    const c = vp.ctx;
+    if (c && c.state === "running" && !vp.src) { try { c.suspend().catch(() => {}); } catch {} }
+  };
+  if (now) go();
+  else _vpSuspendT = setTimeout(go, 2500);
 }
 
 /* 녹음 시작 등, 미리듣기를 완전히 내려야 할 때 */
 function vpShutdown() {
   stopVoicePreview();
   vpReleaseBuffer();
+  clearTimeout(_vpSuspendT); _vpSuspendT = null;
   const c = vp.ctx;
   vp.ctx = null;
   if (c) { try { c.close().catch(() => {}); } catch {} }
+  /* recorder.start 직전에만 불리므로 여기서 되돌려도 record.js 가 바로 뒤에 덮는다 */
+  if (_vpSessionOn) {
+    _vpSessionOn = false;
+    try { if (navigator.audioSession?.type === "playback") navigator.audioSession.type = "auto"; } catch {}
+  }
 }
 
 /* 같은 파일을 연달아 누를 때 다운로드가 겹치지 않게 한 번만 받는다(클로드·제미나이 검토) */
@@ -2931,7 +2953,9 @@ function vpLastEnd(rec) {
   let last = 0;
   for (const s of rec?.segments || []) {
     const e = Number(s?.end);
-    if (Number.isFinite(e) && e > last) last = e;
+    const st = Number(s?.start);
+    const v = Number.isFinite(e) && e > 0 ? e : (Number.isFinite(st) && st > 0 ? st : 0);
+    if (v > last) last = v;
   }
   return last;
 }
@@ -2955,8 +2979,11 @@ function vpGetBuffer(rec, liveCtx) {
     const rate = previewRateFor(vpEstSec(rec), 96 * 1024 * 1024, 1, 24000);   // 목소리 확인엔 24kHz 상한
     const off = vpOffline(rate);
     const ab = await blob.arrayBuffer();
+    const t0 = performance.now();
     let buf = await vpDecodeBuffer(off || liveCtx, ab);
+    const chs = buf.numberOfChannels;
     buf = vpToMono(buf, liveCtx);
+    vpLog(`디코딩 ${Math.round(performance.now() - t0)}ms · ${chs}ch · ${buf.sampleRate}Hz${off ? "" : " · ⚠오프라인 컨텍스트 없음"}`);
     const lastEnd = vpLastEnd(rec);
     /* fMP4 가 첫 조각까지만 풀린 경우 — 그대로 틀면 위치가 파일 끝으로 클램프돼 '같은 소리'가 된다 */
     if (lastEnd > buf.duration + 1) {
@@ -3095,7 +3122,7 @@ async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
   const wasLoading = !sounding && vp.btn === btn && vp.row === row && (btn || row) && !sameSeg;
   stopVoicePreview();
   if (wasPlaying) { vpSleep(); return; }
-  if (wasLoading) return;                        // 로딩 중 같은 버튼을 다시 누르면 취소
+  if (wasLoading) { vpSleep(); return; }         // 로딩 중 같은 버튼을 다시 누르면 취소
   if (!rec || !seg) return;
   if (S.mode !== "live" || !rec.audioId) { toast("이 기록에는 오디오 파일이 없습니다"); return; }
   /* 녹음 중에 스피커로 들으면 소리가 마이크로 다시 들어가 VAD·말한 구간·전사가 오염된다 */
@@ -3120,7 +3147,9 @@ async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
       try {
         const buffer = await vpGetBuffer(rec, ctx);
         if (token !== _vpToken) return;
-        if (!(await woke) && !(await vpWake(ctx))) throw new Error("오디오 출력을 켜지 못했습니다 · 다시 눌러 주세요");
+        if (!(await woke) && !(await vpWake(ctx))) {
+          throw Object.assign(new Error("오디오 출력을 켜지 못했습니다 · 한 번 더 눌러 주세요"), { vpFatal: true });
+        }
         if (token !== _vpToken) return;
         const w = previewWindow(seg, { duration: buffer.duration });     // 실제 디코딩된 길이로 클램프
         const src = ctx.createBufferSource();
@@ -3139,13 +3168,14 @@ async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
         };
         src.onended = done;
         src.start(0, w.at, w.dur);                                   // ← 샘플 단위 정확한 위치·길이
-        vpLog(`WA ${w.at.toFixed(2)}s+${w.dur.toFixed(1)} · buf ${buffer.duration.toFixed(1)}s@${buffer.sampleRate}`);
+        vpLog(`WA ${w.at.toFixed(2)}s+${w.dur.toFixed(1)} · buf ${buffer.duration.toFixed(1)}s@${buffer.sampleRate} · 전사끝 ${vpLastEnd(rec).toFixed(1)}s`);
         paintVoicePreview("playing");
         clearTimeout(vp.timer);
         vp.timer = setTimeout(done, Math.max(800, w.dur * 1000 + 900));   // onended 안 오는 경우 대비
         return;
       } catch (e) {
         if (token !== _vpToken) return;
+        if (e?.vpFatal) throw e;              // 디코딩은 성공 — 폴백 대신 이유를 그대로 안내
         vpLog(`WA 실패 → <audio>: ${e?.message || e}`);
       }
     }

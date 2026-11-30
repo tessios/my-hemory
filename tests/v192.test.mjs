@@ -148,14 +148,20 @@ test("앱 — 무음 스위치에서도 들리게 오디오 세션을 재생 모
   assert.match(appSrc, /navigator\.audioSession\.type = on \? "playback" : "auto"/);
   const fn = appSrc.slice(appSrc.indexOf("async function playVoicePreview("));
   assert.ok(fn.indexOf("vpAudioSession(true)") > 0);
-  assert.match(appSrc, /function vpSleep\(\)/);
+  assert.match(appSrc, /function vpSleep\(now = false\)/);
   assert.match(appSrc, /c\.suspend\(\)\.catch/);
+  /* 마이크를 들고 있는 동안(keepMic)에는 세션을 건드리지 않는다 */
+  assert.match(appSrc, /function vpMicBusy\(\)/);
+  assert.match(appSrc, /if \(vpMicBusy\(\)\) \{ vpLog/);
 });
 
-test("앱 — iOS 'interrupted' 도 깨운다(running 이 아니면 resume)", () => {
-  assert.match(appSrc, /if \(ctx\.state === "running"\) return Promise\.resolve\(true\)/);
-  assert.match(appSrc, /ctx\.resume\(\)/);
+test("앱 — iOS 'interrupted' 도 깨운다(running 이어도 resume, suspend 경쟁 방지)", () => {
+  assert.match(appSrc, /clearTimeout\(_vpSuspendT\); _vpSuspendT = null;/);
+  assert.match(appSrc, /try \{ p = ctx\.resume\(\); \} catch \{\}/);
   assert.match(appSrc, /if \(!\(await woke\) && !\(await vpWake\(ctx\)\)\)/);
+  assert.match(appSrc, /if \(e\?\.vpFatal\) throw e;/);
+  /* suspend 는 2.5초 늦게 (연달아 누를 때 경쟁 방지) */
+  assert.match(appSrc, /_vpSuspendT = setTimeout\(go, 2500\)/);
 });
 
 test("앱 — 녹음 시작 전에는 미리듣기 엔진을 완전히 내린다(파형·자동 마이크 회귀 방지)", () => {

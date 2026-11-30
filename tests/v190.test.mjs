@@ -227,7 +227,9 @@ test("앱 — 학습 재료를 pure 함수로 만들어 라벨/문장 지정이 
 });
 
 test("앱 — 화면이 가려지면(잠금·앱 전환) 미리듣기를 멈춘다", () => {
-  assert.match(appSrc, /if \(vp\.seg\) stopVoicePreview\(\)/);
+  /* v1.9.2: 조건 없이 멈추고 바로 재운다(로딩 중 잠금도 재생되지 않게) */
+  assert.match(appSrc, /stopVoicePreview\(\);\s+\/\/ 화면 잠금·앱 전환/);
+  assert.match(appSrc, /vpSleep\(true\);\s+\/\/ 오디오 하드웨어·세션도 바로/);
 });
 
 test("앱 — 같은 파일을 연달아 누를 때 다운로드가 겹치지 않는다", () => {
