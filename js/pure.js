@@ -581,6 +581,37 @@ export function representativeSegments(segments = [], { label = null, name = "",
   return picked.sort((a, b) => a.start - b.start);
 }
 
+/* ── 화자 미리듣기 구간 (v1.9.2) ────────────────────────────────────────
+   David님 11/30: "그 부분이 아니라 다른 목소리가 나와" — 재생 구간을 계산하는 부분을
+   화면에서 떼어 순수 함수로 두고 테스트로 고정한다.
+   · at: 살짝 앞(lead 0.2초)에서 시작해 첫 음절이 잘리지 않게
+   · dur: 문장 끝까지, 최대 maxSec(12초), 파일 길이를 넘지 않게
+   · end/start: 문장의 [start, end] (end 가 없으면 최소 5초로 본다) */
+export function previewWindow(seg, { duration = null, maxSec = 12, lead = 0.2 } = {}) {
+  const start = Math.max(0, Number(seg?.start) || 0);
+  const rawEnd = Number(seg?.end);
+  const spokenEnd = Math.max(start + 0.6, Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 5);
+  const total = Number.isFinite(duration) && duration > 0 ? duration : null;
+  const at = total ? Math.min(Math.max(0, start - lead), Math.max(0, total - 0.3)) : Math.max(0, start - lead);
+  const limit = total ? Math.min(total, start + maxSec) : start + maxSec;
+  const end = Math.min(spokenEnd, limit);
+  const dur = Math.max(0.5, Math.min(Math.max(0.6, end - at), maxSec, total ? total - at : Infinity));
+  return { start, at, end, dur };
+}
+
+/* 디코딩해 들고 있을 오디오의 표본율 — 디코딩 결과(Float32)를 예산 안으로.
+   30분 기록이면 8kHz(전화 품질), 8분이면 16~24kHz 로 떨어져 메모리를 지킨다.
+   · 길이를 모르면(0·NaN) 30분으로 보수적으로 본다 — 48kHz 로 통째로 풀면 690MB 가 된다
+   · 기본 채널 수는 모노(아이폰 마이크 녹음은 대개 모노) */
+export const PREVIEW_RATES = [48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
+export function previewRateFor(durSec, budgetBytes = 96 * 1024 * 1024, channels = 1, maxRate = 48000) {
+  const n = Number(durSec);
+  const d = Number.isFinite(n) && n > 0 ? n : 1800;    // 모르면 30분으로 본다
+  const max = Math.floor(budgetBytes / (d * 4 * Math.max(1, Math.min(2, channels))));
+  for (const r of PREVIEW_RATES) if (r <= maxRate && max >= r) return r;
+  return 8000;
+}
+
 /* 앱이 붙인 이름 → 파이프라인 학습용 구간 목록 (v1.9에서 pure 로 분리)
    · 라벨 단위(화자 1 전체)든 문장 단위(이 문장만)든, applySpeakerNames 를 거친 세그먼트는
      같은 모양(speaker=이름, speakerAuto=false)이므로 둘 다 여기로 들어온다.

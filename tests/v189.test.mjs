@@ -21,12 +21,12 @@ const recSrc = readFileSync(join(root, "js", "record.js"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 test("버전 1.9.0 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.1");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.1/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.1"/);
+  assert.equal(ver.version, "1.9.2");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.2/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.2"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.1/);
-  assert.match(html, /app\.css\?v=1\.9\.1/);
+  assert.match(html, /app\.js\?v=1\.9\.2/);
+  assert.match(html, /app\.css\?v=1\.9\.2/);
 });
 
 /* ── ① 탭 판정(tapNext) — '정확히 0' 만 죽음으로 본다 ─────────────────

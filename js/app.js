@@ -16,7 +16,7 @@ import {
   speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
   setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
-  representativeSegments, speakerAssignmentsOf,
+  representativeSegments, speakerAssignmentsOf, previewWindow, previewRateFor,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel } from "./lifecycle.js";
 import {
@@ -525,6 +525,7 @@ async function startFaceRecording() {
   S.resume.armed = false;            // 엎어서 시작하면 '이어서 녹음' 대기는 끝난다
   try {
     // 마이크는 한 번 열어 둔 것을 그대로 쓴다(끝나도 닫지 않는다) → 다음 엎기에도 재세팅 없음
+    vpShutdown();                       // 녹음 시작 전에 미리듣기 엔진·세션을 완전히 내린다(v1.9.2)
     await S.recorder.start({ vad: localSettings().vad !== false, keepMic: true });
   } catch (e) {
     console.warn("face start", e);
@@ -896,6 +897,7 @@ function renderResBar() {
 async function startResumedRecording({ type = "work" } = {}) {
   if (S.mode !== "live" || S.res.on || !recorderIdle()) return false;
   try {
+    vpShutdown();                       // 녹음 시작 전에 미리듣기 엔진·세션을 완전히 내린다(v1.9.2)
     await S.recorder.start({ vad: localSettings().vad !== false, keepMic: true });
   } catch (e) {
     console.warn("resume start", e);
@@ -1394,6 +1396,8 @@ function bindGlobal() {
       rescueRecording("hidden");
       markBackgrounded();          // 스트림은 그대로 들고 간다(대여 유지)
       if (vp.seg) stopVoicePreview();   // 화면 잠금·앱 전환에서 미리듣기가 남지 않게(v1.9)
+      vpReleaseBuffer();                // 떠날 때 디코딩 버퍼(수십 MB)도 놓는다(v1.9.2)
+      vpSleep();                        // 오디오 하드웨어·세션도 놓는다(배터리·녹음 세션 보호)
     } else {
       renderAutoBar(); resumeConnection();
       scheduleResume();
@@ -2719,14 +2723,38 @@ async function fetchAudioBlob(fileId) {
   return res.blob();
 }
 
-/* ── 화자 대표 목소리 미리듣기 (v1.9) ─────────────────────────────
+/* ── 화자 대표 목소리 미리듣기 (v1.9 · v1.9.2 재생 엔진) ─────────────────
    David님 11/30: "화자를 클릭하면 목소리가 나와야지 … 대표목소리나 문장 들어보고 정할 수 있게".
    이름을 붙이기 전에 그 화자의 대표 문장 1~3개를 그 자리에서 재생한다.
-   · 오디오는 드라이브에서 한 번만 받아(audioCache) 시트 안에서 구간만 재생
-   · 같은 버튼을 다시 누르면 정지, 시트를 닫으면 확실히 멈춘다(iOS 에서 소리가 남지 않게)
-   · 원본 하나가 30분 단위로 나뉜 기록이라 start/end 는 그 파일 안의 시각이다 */
-const vp = { audio: null, url: null, fileId: null, seg: null, btn: null, row: null, timer: null };
+   · 오디오는 드라이브에서 한 번만 받아 구간만 재생, 같은 버튼을 다시 누르면 정지
+   · 원본 하나가 30분 단위로 나뉜 기록이라 start/end 는 그 파일 안의 시각이다
+
+   v1.9.2 — David님 실기 지적 "다 같은 화자의 같은 부분 목소리만 나와 · 그 부분이 아니라":
+   v1.9.1 은 <audio>+Blob URL 에서 currentTime 을 옮긴 뒤 play() 했다. 이 앱의 녹음은
+   MediaRecorder 가 만든 **조각난 MP4(fMP4)** 라 seek 색인이 없고 길이가 0/Infinity 로 잡혀,
+   iOS Safari/PWA 는 그 seek 를 조용히 무시하고 0초부터 재생했다 — 어느 화자를 눌러도
+   파일 맨 앞(첫 화자) 목소리가 났다. 그래서 구간 재생을 Web Audio 로 바꿨다.
+     · 재생용 AudioContext 는 **기기 기본 표본율 하나만** 두고 앱 수명 동안 닫지 않는다
+       (iOS 에서 비기본 표본율 컨텍스트가 소리를 찌그러뜨린 사례가 있다)
+     · 디코딩은 OfflineAudioContext(1채널, 원하는 표본율) — 용량 예산에 맞춰 표본율을 낮추고
+       모노로 합쳐 메모리를 줄인다. 컨테이너 seek 지원 여부와 무관하게 통째로 푼다
+     · AudioBufferSourceNode.start(0, offset, duration) — 샘플 단위로 정확한 위치·길이
+     · iOS 는 'suspended' 뿐 아니라 'interrupted'(통화·Siri·복귀) 도 resume 해야 소리가 난다
+     · 무음 스위치: navigator.audioSession.type = "playback" (Safari 16.4+), 끝나면 auto
+     · 끝나면 컨텍스트를 suspend 해 하드웨어·배터리를 놓고, 시트를 닫거나 앱을 떠나면 버퍼를 놓는다
+     · 디코딩이 안 되거나 길이가 모자라면(fMP4 일부만 풀린 경우) <audio> 폴백 */
+const vp = {
+  ctx: null,                 // 재생용(기본 표본율) — 앱 수명 동안 1개
+  buffer: null, bufferId: null, bufferRate: 0,
+  src: null, seg: null, btn: null, row: null, timer: null,
+  el: null, url: null, elId: null,   // <audio> 폴백
+};
 let _vpToken = 0;
+let _vpGen = 0;                        // 버퍼를 놓을 때마다 +1 — 늦게 끝난 디코딩이 되살리지 않게
+const _vpDecoding = new Map();         // audioId → Promise<AudioBuffer> (동시 디코딩 방지)
+let _vpSessionOn = false;
+let _vpDebug = false;
+let _vpTaps = 0;
 const VP_PLAY_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" style="margin-left:1px"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>';
 const VP_PAUSE_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>';
 
@@ -2748,25 +2776,202 @@ function paintVoicePreview(mode) {
   }
 }
 
+/* 실기 진단 — 설정 화면의 '버전' 글씨를 5번 두드리면 켜진다.
+   아이폰에서 어느 엔진으로(WA/<audio>) 어디서(초) 얼마나 났는지 토스트로 보여 준다. */
+function vpLog(msg) {
+  try { console.info("[vp]", msg); } catch {}
+  if (_vpDebug) toast(String(msg), 2600);
+}
+function vpDebugToggle() {
+  _vpDebug = !_vpDebug;
+  try { localStorage.setItem("hemory.vpdebug", _vpDebug ? "1" : "0"); } catch {}
+  toast(_vpDebug ? "미리듣기 진단 켜짐 · 이제 ▶ 마다 재생 정보를 보여 줍니다" : "미리듣기 진단 꺼짐", 2600);
+}
+
+function vpStopSource() {
+  const s = vp.src;
+  vp.src = null;
+  if (!s) return;
+  try { s.onended = null; } catch {}
+  try { s.stop(); } catch {}
+  try { s.disconnect(); } catch {}
+}
+
 function stopVoicePreview() {
   _vpToken++;
   clearTimeout(vp.timer);
   vp.timer = null;
-  const a = vp.audio;
+  vpStopSource();
+  const a = vp.el;
   if (a) {
     try { a.pause(); } catch {}
-    a.onended = null; a.ontimeupdate = null; a.onloadedmetadata = null; a.onerror = null;
+    a.onended = null; a.ontimeupdate = null; a.onerror = null;
     try { a.removeAttribute("src"); a.load(); } catch {}
   }
   if (vp.url) { try { URL.revokeObjectURL(vp.url); } catch {} }
-  vp.url = null; vp.fileId = null; vp.seg = null;
+  vp.url = null; vp.elId = null; vp.seg = null;
   paintVoicePreview("idle");
   vp.btn = null; vp.row = null;
 }
 
-/* seg = { start, end } (초). 같은 구간을 다시 누르면 정지 */
+function vpReleaseBuffer() {
+  _vpGen++;
+  vp.buffer = null; vp.bufferId = null; vp.bufferRate = 0;
+}
+
+function vpEl() { return vp.el || (vp.el = new Audio()); }
+
+/* 무음 스위치가 켜져 있어도 Web Audio 가 들리게 (Safari 16.4+ 의 audio session API)
+   · 이미 그 상태면 건드리지 않는다 — 녹음 중(record.js 는 "play-and-record")에 덮어쓰지 않기 위해서 */
+function vpAudioSession(on) {
+  if (on === _vpSessionOn) return;
+  _vpSessionOn = on;
+  try { if (navigator.audioSession) navigator.audioSession.type = on ? "playback" : "auto"; } catch {}
+}
+
+/* 재생용 컨텍스트 — 기기 기본 표본율, 앱 수명 동안 하나. 닫지 않는다(녹음 시작 때 vpShutdown 만). */
+function vpContext() {
+  if (vp.ctx && vp.ctx.state !== "closed") return vp.ctx;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) throw new Error("이 기기에서는 미리듣기를 지원하지 않습니다");
+  vp.ctx = new AC();
+  return vp.ctx;
+}
+
+/* 제스처 안에서(첫 await 전에) 부른다 — suspended 뿐 아니라 iOS 'interrupted' 도 깨운다 */
+function vpWake(ctx, ms = 1500) {
+  if (!ctx || ctx.state === "closed") return Promise.resolve(false);
+  if (ctx.state === "running") return Promise.resolve(true);
+  let p = null;
+  try { p = ctx.resume(); } catch {}
+  return Promise.race([
+    Promise.resolve(p).catch(() => {}),
+    new Promise((r) => setTimeout(r, ms)),
+  ]).then(() => ctx.state === "running");
+}
+
+/* 소리가 끝났을 때 — 하드웨어·배터리를 놓고 세션을 되돌린다 */
+function vpSleep() {
+  const c = vp.ctx;
+  if (c && c.state === "running" && !vp.src) { try { c.suspend().catch(() => {}); } catch {} }
+  vpAudioSession(false);
+}
+
+/* 녹음 시작 등, 미리듣기를 완전히 내려야 할 때 */
+function vpShutdown() {
+  stopVoicePreview();
+  vpReleaseBuffer();
+  const c = vp.ctx;
+  vp.ctx = null;
+  if (c) { try { c.close().catch(() => {}); } catch {} }
+}
+
+/* 같은 파일을 연달아 누를 때 다운로드가 겹치지 않게 한 번만 받는다(클로드·제미나이 검토) */
+let _vpLoading = null;
+function loadPreviewBlob(rec) {
+  const cached = audioCache.get(rec.audioId);
+  if (cached) return Promise.resolve(cached);
+  if (_vpLoading && _vpLoading.fileId === rec.audioId) return _vpLoading.promise;
+  const promise = drive.audioBlob(rec.audioId, { name: rec.audioName || "" })
+    .then((b) => { rememberAudio(rec.audioId, b); return b; })
+    .finally(() => { if (_vpLoading && _vpLoading.promise === promise) _vpLoading = null; });
+  _vpLoading = { fileId: rec.audioId, promise };
+  return promise;
+}
+
+function vpDecodeBuffer(ctx, ab) {
+  return new Promise((res, rej) => {
+    let done = false;
+    const ok = (b) => {
+      if (done) return;
+      done = true;
+      if (b && b.duration > 0) res(b);
+      else rej(new Error("빈 오디오"));
+    };
+    const bad = (e) => {
+      if (done) return;
+      done = true;
+      rej(e || new Error("오디오를 해석하지 못했습니다"));
+    };
+    try {
+      const p = ctx.decodeAudioData(ab, ok, bad);
+      if (p && typeof p.then === "function") p.then(ok, bad);
+    } catch (e) { bad(e); }
+  });
+}
+
+/* 원하는 표본율로 푸는 오프라인 컨텍스트 — 제스처가 필요 없고 재생 컨텍스트를 건드리지 않는다 */
+function vpOffline(rate) {
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!OAC) return null;
+  try { return new OAC({ numberOfChannels: 1, length: Math.max(1, rate), sampleRate: rate }); } catch {}
+  try { return new OAC(1, Math.max(1, rate), rate); } catch {}
+  return null;
+}
+
+/* 2채널이면 모노로 합친다(아이폰 마이크 녹음은 대개 모노라 그대로 지나간다) */
+function vpToMono(buf, ctx) {
+  if (!buf || buf.numberOfChannels <= 1) return buf;
+  try {
+    const n = buf.length;
+    const out = ctx.createBuffer(1, n, buf.sampleRate);
+    const o = out.getChannelData(0);
+    const chs = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) chs.push(buf.getChannelData(c));
+    for (let i = 0; i < n; i++) {
+      let v = 0;
+      for (let c = 0; c < chs.length; c++) v += chs[c][i];
+      o[i] = v / chs.length;
+    }
+    return out;
+  } catch { return buf; }
+}
+
+function vpLastEnd(rec) {
+  let last = 0;
+  for (const s of rec?.segments || []) {
+    const e = Number(s?.end);
+    if (Number.isFinite(e) && e > last) last = e;
+  }
+  return last;
+}
+
+/* 예산 계산용 길이 — duration_sec 은 '마지막 문장의 끝'이라 실제 파일보다 짧다(506 vs 546초).
+   전사 안 된 꼬리까지 여유를 두고, 모르면 0(→ 30분으로 본다). */
+function vpEstSec(rec) {
+  const base = Math.max(Number(rec?.duration_sec) || 0, vpLastEnd(rec));
+  return base > 0 ? base * 1.15 + 30 : 0;
+}
+
+/* 파일 하나를 한 번만 디코딩해 캐시 — 동시에 두 번 풀지 않는다(메모리 2배 방지) */
+function vpGetBuffer(rec, liveCtx) {
+  if (vp.buffer && vp.bufferId === rec.audioId) return Promise.resolve(vp.buffer);
+  const busy = _vpDecoding.get(rec.audioId);
+  if (busy) return busy;
+  if (vp.bufferId && vp.bufferId !== rec.audioId) vpReleaseBuffer();   // 두 파일을 동시에 들지 않는다
+  const gen = _vpGen;
+  const p = (async () => {
+    const blob = await loadPreviewBlob(rec);
+    const rate = previewRateFor(vpEstSec(rec), 96 * 1024 * 1024, 1, 24000);   // 목소리 확인엔 24kHz 상한
+    const off = vpOffline(rate);
+    const ab = await blob.arrayBuffer();
+    let buf = await vpDecodeBuffer(off || liveCtx, ab);
+    buf = vpToMono(buf, liveCtx);
+    const lastEnd = vpLastEnd(rec);
+    /* fMP4 가 첫 조각까지만 풀린 경우 — 그대로 틀면 위치가 파일 끝으로 클램프돼 '같은 소리'가 된다 */
+    if (lastEnd > buf.duration + 1) {
+      throw new Error(`디코딩 길이 부족(${buf.duration.toFixed(1)}s < 전사 ${lastEnd.toFixed(1)}s)`);
+    }
+    if (gen === _vpGen) { vp.buffer = buf; vp.bufferId = rec.audioId; vp.bufferRate = buf.sampleRate; }
+    return buf;
+  })().finally(() => _vpDecoding.delete(rec.audioId));
+  _vpDecoding.set(rec.audioId, p);
+  return p;
+}
+
 /* 아주 짧은 무음 WAV — iOS 에서 '이 오디오 요소는 사용자 제스처로 열렸다'를 한 번 표시해 둔다.
-   Drive 에서 Blob 을 받는 동안(수백 ms~수 초) 제스처가 끊겨 첫 play() 가 막히는 것을 막는다. */
+   Drive 에서 Blob 을 받는 동안(수백 ms~수 초) 제스처가 끊겨 첫 play() 가 막히는 것을 막는다.
+   (Web Audio 를 못 쓰는 기기의 <audio> 폴백용) */
 const VP_SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
 function primeVoiceAudio(a) {
@@ -2802,51 +3007,95 @@ function waitAudioMeta(a, ms = 5000) {
   });
 }
 
-/* currentTime 을 옮긴 뒤 실제로 그 자리에 섰는지 확인 (분할 파일·iOS 에서 조용히 실패하는 경우) */
-async function seekAudio(a, at, ms = 1600) {
-  /* iOS 는 Blob m4a 의 duration 을 Infinity 로 두고 seek 을 막는 경우가 있다 —
-     메인 플레이어와 같은 방법(끝으로 한 번 이동)으로 길이를 확정한 뒤 다시 찾는다. */
-  if (!isFinite(a.duration) || a.duration <= 0) {
-    try { a.currentTime = 1e7; } catch {}
-    await new Promise((r) => {
-      const f = () => { a.removeEventListener("durationchange", f); r(); };
-      a.addEventListener("durationchange", f);
-      setTimeout(r, 800);
-    });
-    try { a.currentTime = 0; } catch {}
-  }
+/* currentTime 게터는 '넣은 값'을 그대로 돌려줄 수 있어 비교로는 확인이 안 된다.
+   timeupdate 로 그 자리에서 시간이 실제로 흐르는지 본다. */
+function vpConfirmPosition(a, at, ms = 1600) {
   return new Promise((res) => {
-    let done = false;
-    const fin = (ok) => { if (done) return; done = true; a.onseeked = null; res(ok); };
-    try { a.currentTime = at; } catch { return fin(false); }
-    if (Math.abs(a.currentTime - at) < 0.35) {
-      /* 이미 그 자리 — seeked 가 오지 않을 수 있다 */
-      setTimeout(() => fin(true), 60);
-      return;
-    }
-    a.onseeked = () => fin(true);
-    setTimeout(() => fin(Math.abs(a.currentTime - at) < 1.2), ms);
+    let base = null, done = false;
+    const fin = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      a.removeEventListener("timeupdate", on);
+      res(ok);
+    };
+    const on = () => {
+      if (a.seeking) return;
+      const now = a.currentTime;
+      if (base === null) { base = now; return; }
+      if (now > base + 0.05) fin(now >= at - 0.6 && now <= at + 5);
+    };
+    const t = setTimeout(() => fin(false), ms);
+    a.addEventListener("timeupdate", on);
   });
 }
 
-/* 같은 파일을 연달아 누를 때 다운로드가 겹치지 않게 한 번만 받는다(클로드·제미나이 검토) */
-let _vpLoading = null;
-function loadPreviewBlob(rec) {
-  const cached = audioCache.get(rec.audioId);
-  if (cached) return Promise.resolve(cached);
-  if (_vpLoading && _vpLoading.fileId === rec.audioId) return _vpLoading.promise;
-  const promise = drive.audioBlob(rec.audioId, { name: rec.audioName || "" })
-    .then((b) => { rememberAudio(rec.audioId, b); return b; })
-    .finally(() => { if (_vpLoading && _vpLoading.promise === promise) _vpLoading = null; });
-  _vpLoading = { fileId: rec.audioId, promise };
-  return promise;
+/* ── 폴백: Web Audio 를 못 쓰는 기기·코덱 ────────────────────────────
+   iOS 는 멈춰 있는 <audio> 의 currentTime 을 무시하고 0초부터 트는 일이 있어,
+   순서를 뒤집는다 — 먼저 재생을 시작하고(그 사이 음소거) 그 다음 위치를 옮긴다. */
+async function playVoicePreviewElement(rec, seg, { token }) {
+  const a = vpEl();
+  a.preload = "auto";
+  a.setAttribute("playsinline", "");
+  if (vp.elId !== rec.audioId || !a.src) {
+    const blob = await loadPreviewBlob(rec);
+    if (token !== _vpToken) return;
+    if (vp.url) { try { URL.revokeObjectURL(vp.url); } catch {} }
+    vp.url = URL.createObjectURL(blob);
+    vp.elId = rec.audioId;
+    a.src = vp.url;
+  }
+  if (token !== _vpToken) return;
+  const metaOk = await waitAudioMeta(a);
+  if (token !== _vpToken) return;
+  if (!metaOk) throw new Error("오디오를 준비하지 못했습니다 · 다시 눌러 주세요");
+  const w = previewWindow(seg, { duration: isFinite(a.duration) && a.duration > 0 ? a.duration : null });
+  const start = w.start, at = w.at;
+  const stopAt = at + w.dur;
+  const finish = () => {
+    if (token !== _vpToken) return;
+    clearTimeout(vp.timer); vp.timer = null;
+    try { a.pause(); } catch {}
+    a.ontimeupdate = null;
+    vp.seg = null;
+    vpSleep();
+    paintVoicePreview("idle");
+    vp.btn = null; vp.row = null;
+  };
+  vp.seg = { start, end: stopAt };
+  a.muted = true;                                  // 위치를 옮기는 동안 맨 앞 소리가 새지 않게
+  try { await a.play(); } catch (e) { a.muted = false; throw e; }
+  if (token !== _vpToken) { try { a.pause(); } catch {} return; }
+  try { a.currentTime = Math.max(0, at); } catch {}
+  const landed = await vpConfirmPosition(a, Math.max(0, at));
+  if (token !== _vpToken) { try { a.pause(); } catch {} return; }
+  if (!landed) {
+    try { a.pause(); } catch {}
+    a.muted = false;
+    const sk = a.seekable && a.seekable.length ? a.seekable.end(a.seekable.length - 1) : 0;
+    vpLog(`<audio> seek 실패 · seekable ${Number(sk).toFixed(1)}s`);
+    throw new Error("그 문장 위치로 이동하지 못했습니다 · 다시 눌러 주세요");
+  }
+  /* 확인하느라 음소거로 흘려보낸 앞부분을 되감는다(재생 중 seek 는 iOS 에서도 잘 먹는다) */
+  try { a.currentTime = Math.max(0, at); } catch {}
+  a.muted = false;
+  if (a.paused) { try { await a.play(); } catch { throw new Error("소리를 켜지 못했습니다 · 한 번 더 눌러 주세요"); } }
+  a.ontimeupdate = () => { if (a.currentTime >= stopAt - 0.25) finish(); };
+  a.onended = finish;
+  paintVoicePreview("playing");
+  vpLog(`<audio> ${at.toFixed(2)}s+${w.dur.toFixed(1)} · 파일 ${(isFinite(a.duration) ? a.duration : 0).toFixed(1)}s`);
+  clearTimeout(vp.timer);
+  vp.timer = setTimeout(finish, Math.max(600, (stopAt - at) * 1000 + 900));
 }
 
 async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
-  const wasPlaying = !!vp.seg && !!vp.audio && !vp.audio.paused
-    && Math.abs(Number(vp.seg.start) - Number(seg?.start)) < 0.01 && vp.row === row && vp.btn === btn;
+  const sameSeg = !!vp.seg && !!seg && Math.abs(Number(vp.seg.start) - Number(seg.start)) < 0.01;
+  const sounding = !!(vp.src || (vp.el && vp.el.src && !vp.el.paused));
+  const wasPlaying = sameSeg && sounding && vp.row === row && vp.btn === btn;
+  const wasLoading = !sounding && vp.btn === btn && vp.row === row && (btn || row) && !sameSeg;
   stopVoicePreview();
-  if (wasPlaying) return;
+  if (wasPlaying) { vpSleep(); return; }
+  if (wasLoading) return;                        // 로딩 중 같은 버튼을 다시 누르면 취소
   if (!rec || !seg) return;
   if (S.mode !== "live" || !rec.audioId) { toast("이 기록에는 오디오 파일이 없습니다"); return; }
   /* 녹음 중에 스피커로 들으면 소리가 마이크로 다시 들어가 VAD·말한 구간·전사가 오염된다 */
@@ -2854,61 +3103,58 @@ async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
     toast("녹음 중에는 미리듣기를 할 수 없습니다 · 녹음을 멈추고 들어보세요", 3200);
     return;
   }
+
   const token = ++_vpToken;
   vp.btn = btn; vp.row = row;
   paintVoicePreview("loading");
+  try { S.player?.audio?.pause(); } catch {}
+
+  /* ── 여기까지 await 없음 = 사용자 제스처 안 ── */
+  vpAudioSession(true);
+  primeVoiceAudio(vpEl());                       // 폴백용(디코딩 실패 시엔 제스처가 이미 끊겨 있다)
+  let ctx = null, woke = Promise.resolve(false);
+  try { ctx = vpContext(); woke = vpWake(ctx); } catch { ctx = null; }
+
   try {
-    try { S.player?.audio?.pause(); } catch {}
-    const a = vp.audio || (vp.audio = new Audio());
-    a.preload = "auto";
-    a.setAttribute("playsinline", "");
-    /* iOS: Blob 을 받기 전에 같은 제스처 안에서 요소를 먼저 열어 둔다 */
-    const unlock = primeVoiceAudio(a);
-    if (vp.fileId !== rec.audioId || !a.src) {
-      const blob = await loadPreviewBlob(rec);
-      if (token !== _vpToken) return;
-      if (unlock) await unlock;
-      if (token !== _vpToken) return;
-      if (vp.url) { try { URL.revokeObjectURL(vp.url); } catch {} }
-      vp.url = URL.createObjectURL(blob);
-      vp.fileId = rec.audioId;
-      a.src = vp.url;
+    if (ctx) {
+      try {
+        const buffer = await vpGetBuffer(rec, ctx);
+        if (token !== _vpToken) return;
+        if (!(await woke) && !(await vpWake(ctx))) throw new Error("오디오 출력을 켜지 못했습니다 · 다시 눌러 주세요");
+        if (token !== _vpToken) return;
+        const w = previewWindow(seg, { duration: buffer.duration });     // 실제 디코딩된 길이로 클램프
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(ctx.destination);
+        vp.src = src;
+        vp.seg = { start: w.start, end: w.at + w.dur };
+        const done = () => {
+          if (vp.src !== src) return;
+          vpStopSource();
+          clearTimeout(vp.timer); vp.timer = null;
+          vp.seg = null;
+          vpSleep();
+          paintVoicePreview("idle");
+          vp.btn = null; vp.row = null;
+        };
+        src.onended = done;
+        src.start(0, w.at, w.dur);                                   // ← 샘플 단위 정확한 위치·길이
+        vpLog(`WA ${w.at.toFixed(2)}s+${w.dur.toFixed(1)} · buf ${buffer.duration.toFixed(1)}s@${buffer.sampleRate}`);
+        paintVoicePreview("playing");
+        clearTimeout(vp.timer);
+        vp.timer = setTimeout(done, Math.max(800, w.dur * 1000 + 900));   // onended 안 오는 경우 대비
+        return;
+      } catch (e) {
+        if (token !== _vpToken) return;
+        vpLog(`WA 실패 → <audio>: ${e?.message || e}`);
+      }
     }
-    if (unlock) await unlock;
-    if (token !== _vpToken) return;
-    const metaOk = await waitAudioMeta(a);
-    if (token !== _vpToken) return;
-    if (!metaOk) throw new Error("오디오를 준비하지 못했습니다 · 다시 눌러 주세요");
-    const start = Math.max(0, Number(seg.start) || 0);
-    const rawEnd = Number(seg.end);
-    const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : null;
-    let end = Math.max(start + 0.6, Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 5);
-    end = Math.min(end, start + 12);                       // 너무 길게 틀지 않는다
-    if (dur) end = Math.min(end, dur);
-    const at = Math.max(0, start - 0.2);
-    const seekOk = await seekAudio(a, at);
-    if (token !== _vpToken) return;
-    if (!seekOk) throw new Error("그 문장 위치로 이동하지 못했습니다 · 다시 눌러 주세요");
-    const finish = () => {
-      if (token !== _vpToken) return;
-      clearTimeout(vp.timer);
-      try { a.pause(); } catch {}
-      vp.seg = null;
-      paintVoicePreview("idle");
-    };
-    a.onended = finish;
-    /* timeupdate 는 250ms 간격이라 끝에서 살짝 일찍 끊고, 타이머로도 한 번 더 막는다 */
-    a.ontimeupdate = () => { if (a.currentTime >= end - 0.25) finish(); };
-    vp.seg = { start, end };
-    await a.play();
-    if (token !== _vpToken) { try { a.pause(); } catch {} return; }
-    clearTimeout(vp.timer);
-    vp.timer = setTimeout(finish, Math.max(400, (end - at) * 1000 + 600));
-    paintVoicePreview("playing");
+    await playVoicePreviewElement(rec, seg, { token });
   } catch (e) {
     if (token !== _vpToken) return;
     paintVoicePreview("idle");
     vp.btn = null; vp.row = null;
+    vpSleep();
     toast(e?.message || "목소리를 재생하지 못했습니다");
   }
 }
@@ -3004,6 +3250,7 @@ function setupPlayer(rec, opts = {}) {
 
   const playNow = () => {
     stopVoicePreview();                     // 메인 재생과 미리듣기는 동시에 틀지 않는다(v1.9)
+    vpSleep();                              // 미리듣기 하드웨어·세션을 놓고 메인 재생으로 넘긴다(v1.9.2)
     return audio.play().then(() => setPlaying(true)).catch((e) => {
       setStatus("재생할 수 없습니다 · " + (e?.name === "NotSupportedError" ? "이 기기에서 재생할 수 없는 형식입니다" : (e?.message || "오류")), "error");
       setPlaying(false);
@@ -3022,13 +3269,20 @@ function setupPlayer(rec, opts = {}) {
 
   const seek = (t) => {
     const at = Math.max(0, Number(t) || 0);
+    /* v1.9.2: iOS 는 멈춰 있는 요소의 currentTime 을 무시하고 0초부터 트는 일이 있다.
+       재생을 시작한 뒤 조금 흐른 다음(seek 가 끝난 뒤) 실제 위치를 확인해 한 번 더 옮긴다.
+       currentTime 게터는 '넣은 값'을 그대로 돌려줄 수 있어 바로 비교하면 확인이 안 된다. */
+    const apply = () => { try { audio.currentTime = at; } catch {} };
+    const recheck = () => setTimeout(() => {
+      try { if (!audio.seeking && Math.abs(audio.currentTime - at) > 1.2) apply(); } catch {}
+    }, 300);
     if (!audio.src) {
       if (!canLoad) { highlightSegment(at); return; }
-      ensureThen(() => { try { audio.currentTime = at; } catch {} playNow(); highlightSegment(at); });
+      ensureThen(() => { apply(); Promise.resolve(playNow()).then(recheck, () => {}); highlightSegment(at); });
       return;
     }
-    try { audio.currentTime = at; } catch {}
-    if (audio.paused) playNow();
+    apply();
+    if (audio.paused) Promise.resolve(playNow()).then(recheck, () => {});
   };
 
   nodes.toggle.addEventListener("click", () => {
@@ -3173,6 +3427,10 @@ function closeSheet(immediate = false) {
   S.player?.stop?.();
   S.player = null;
   stopVoicePreview();
+  vpSleep();                                 // 오디오 세션·하드웨어도 놓는다
+  /* 시트를 완전히 닫을 때는 디코딩 버퍼(수십 MB)도 놓는다 —
+     openSheet 가 새 시트를 열기 전에 부르는 즉시 닫기(immediate)에서는 유지한다(v1.9.2) */
+  if (!immediate) vpReleaseBuffer();
   const root = $("#sheet-root");
   const sheet = root.querySelector(".sheet");
   const backdrop = root.querySelector(".sheet-backdrop");
@@ -3317,6 +3575,12 @@ async function renderSettings() {
     <p class="note">새 버전이 나오면 이 버튼을 누르거나, 앱을 다시 열었을 때 자동으로 확인해 <b>캐시를 지우고 새로 엽니다</b>. 그래도 예전 화면이 보이면 아래 캐시 비우기를 한 번 눌러 주세요.</p>
   </div>`;
 
+  /* 미리듣기 진단: 설정의 '버전' 글씨를 5번 두드리면 켜진다 — 아이폰 실기에서 엔진·위치를 토스트로 본다 */
+  $("#s-version")?.addEventListener("click", () => {
+    if (++_vpTaps < 5) return;
+    _vpTaps = 0;
+    vpDebugToggle();
+  });
   $("#s-sync").addEventListener("click", () => syncNow({ manual: true }));
   $("#s-reconnect")?.addEventListener("click", reconnect);
   $("#s-out")?.addEventListener("click", () => {
@@ -4003,6 +4267,7 @@ async function startAutoRecording(day) {
   S.auto.pending = true;
   try {
     // 뒤집어 녹음 대기 중이면 마이크를 계속 들고 있다(다음 엎기에도 바로 시작)
+    vpShutdown();                       // 녹음 시작 전에 미리듣기 엔진·세션을 완전히 내린다(v1.9.2)
     await S.recorder.start({ vad: localSettings().vad !== false, keepMic: faceDownPref() });
   } catch (e) {
     // iOS 는 사용자 조작 없이는 마이크를 열지 못할 때가 있다 → 화면을 한 번 탭하면 다시 시도

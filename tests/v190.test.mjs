@@ -15,6 +15,7 @@ import { representativeSegments, speakerAssignmentsOf, applySpeakerNames } from 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = readFileSync(join(root, "js", "app.js"), "utf8");
 const cssSrc = readFileSync(join(root, "app.css"), "utf8");
+const pureSrc = readFileSync(join(root, "js", "pure.js"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 /* ── ① 대표 문장 고르기 ─────────────────────────────────── */
@@ -165,15 +166,23 @@ test("앱 — 시트를 닫으면 미리듣기도 멈춘다(iOS 소리 잔류 �
   assert.match(close.slice(0, 400), /stopVoicePreview\(\)/);
 });
 
-test("앱 — iOS 제스처: Blob 을 받기 전에 같은 클릭에서 오디오를 열어 둔다", () => {
-  assert.match(appSrc, /const unlock = primeVoiceAudio\(a\)/);
-  assert.match(appSrc, /if \(unlock\) await unlock/);
+test("앱 — iOS 제스처: Blob 을 받기 전에 같은 클릭에서 오디오를 깨워 둔다", () => {
+  /* v1.9.2: Web Audio 컨텍스트를 다운로드·디코딩보다 먼저, 탭 처리 안에서 만든다 */
+  const at = appSrc.indexOf("async function playVoicePreview(rec, seg");
+  assert.ok(at > 0);
+  const fn = appSrc.slice(at);
+  const ctxAt = fn.indexOf("ctx = vpContext()");
+  const loadAt = fn.indexOf("await vpGetBuffer(rec, ctx)");
+  assert.ok(ctxAt > 0 && loadAt > ctxAt, "컨텍스트를 먼저 깨워야 한다");
+  assert.match(fn, /vpWake\(ctx\)/);
+  assert.match(fn, /primeVoiceAudio\(vpEl\(\)\)/);
 });
 
-test("앱 — metadata·seek 확인 없이는 튼지 않는다(0초부터 트는 사고 방지)", () => {
+test("앱 — 구간 재생은 Web Audio 샘플 위치, 폴백도 metadata 없이는 틀지 않는다", () => {
+  assert.match(appSrc, /src\.start\(0, w\.at, w\.dur\)/);
+  assert.match(appSrc, /src\.connect\(ctx\.destination\)/);
   assert.match(appSrc, /const metaOk = await waitAudioMeta\(a\)/);
-  assert.match(appSrc, /const seekOk = await seekAudio\(a, at\)/);
-  assert.match(appSrc, /end = Math.min\(end, start \+ 12\)/);
+  assert.match(pureSrc, /const limit = total \? Math\.min\(total, start \+ maxSec\)/);
 });
 
 test("앱 — 녹음 중에는 미리듣기를 막는다(마이크 되들임·VAD 오염)", () => {
@@ -181,8 +190,8 @@ test("앱 — 녹음 중에는 미리듣기를 막는다(마이크 되들임·VA
 });
 
 test("앱 — 미리듣기는 같은 버튼을 다시 누르면 정지(토글)", () => {
-  assert.match(appSrc, /const wasPlaying = !!vp\.seg/);
-  assert.match(appSrc, /if \(wasPlaying\) return;/);
+  assert.match(appSrc, /const wasPlaying = sameSeg && sounding/);
+  assert.match(appSrc, /if \(wasPlaying\) \{ vpSleep\(\); return; \}/);
 });
 
 /* ── ③ 예약 배너가 시트를 가리지 않는다 ───────────────────── */
@@ -228,6 +237,6 @@ test("앱 — 같은 파일을 연달아 누를 때 다운로드가 겹치지 �
 
 /* ── ④ 버전 ─────────────────────────────────────────────── */
 test("버전 1.9.0 — version.json·config 가 일치", () => {
-  assert.equal(ver.version, "1.9.1");
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.1"/);
+  assert.equal(ver.version, "1.9.2");
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.2"/);
 });
