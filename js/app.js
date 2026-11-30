@@ -16,6 +16,7 @@ import {
   speakerRows, applySpeakerNames, setSpeakerName, speakerNameOf, replaceSpeakerRefs, normName,
   setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
+  representativeSegments, speakerAssignmentsOf,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel } from "./lifecycle.js";
 import {
@@ -2440,13 +2441,16 @@ function openDetail(rec, opts = {}) {
       bodyHTML += sec("화자", `<div class="spk-list">${rows.map((r) => {
         const label = r.label || "";
         const shown = r.name || (label || "화자 미확인");
-        return `<button class="spk-row" data-label="${esc(label)}">
-          <span class="spk-av">${esc(r.name ? initialOf(r.name) : "?")}</span>
-          <span class="spk-main"><b>${esc(shown)}</b><span>${r.count ? `문장 ${r.count}개` : "이 기록의 화자"}${r.name && label ? ` · ${esc(label)}` : label ? "" : " · 이름 없음"}</span></span>
-          <span class="spk-edit">${r.name ? "바꾸기" : "이름 붙이기"}</span>
-        </button>`;
+        return `<div class="spk-item">
+          <button class="spk-row" data-label="${esc(label)}">
+            <span class="spk-av">${esc(r.name ? initialOf(r.name) : "?")}</span>
+            <span class="spk-main"><b>${esc(shown)}</b><span>${r.count ? `문장 ${r.count}개` : "이 기록의 화자"}${r.name && label ? ` · ${esc(label)}` : label ? "" : " · 이름 없음"}</span></span>
+            <span class="spk-edit">${r.name ? "바꾸기" : "이름 붙이기"}</span>
+          </button>
+          <button class="spk-play" type="button" data-vp-play="${esc(label)}" aria-label="${esc(shown)} 대표 목소리 듣기" aria-pressed="false" title="대표 목소리 듣기">${VP_PLAY_ICON}</button>
+        </div>`;
       }).join("")}</div>
-      <p class="note" style="margin-top:8px">이름을 붙이면 타임라인 카드 · 전사 · 인물 탭에 함께 반영되고, 드라이브 JSON에도 남습니다.</p>`);
+      <p class="note" style="margin-top:8px">▶ 로 목소리를 먼저 들어보고, 이름을 붙이면 타임라인 카드 · 전사 · 인물 탭에 함께 반영되고 드라이브 JSON에도 남습니다.</p>`);
     }
   }
 
@@ -2507,6 +2511,11 @@ function openDetail(rec, opts = {}) {
 
   /* 화자 이름 편집 — 라벨(또는 '화자 미확인') 하나를 골라 이름을 붙인다 */
   $$(".spk-row", sheet).forEach((b) => b.addEventListener("click", () => openSpeakerNameSheet(rec, b.dataset.label || "")));
+  /* ▶ — 이름 시트를 열지 않고 그 화자의 대표 문장을 바로 재생 */
+  $$(".spk-play", sheet).forEach((b) => b.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    playLabelPreview(rec, b.dataset.vpPlay || "", b);
+  }));
   /* 전사 문장의 화자 배지를 탭하면 그 문장만 지정/변경 (다자 대화를 문장마다 나눌 때) */
   $$(".tr-spk", sheet).forEach((el) => {
     const open = (e) => {
@@ -2569,15 +2578,16 @@ function openSpeakerNameSheet(rec, label, { segIndex = null, segStart = null } =
   const sheet = openSheet({
     title: perSeg ? "이 문장의 화자" : "화자 이름",
     sub: head,
-    body: `${perSeg ? `<div class="spk-mode">문장 하나만 바꿉니다 · 다른 문장은 그대로</div>` : ""}
-      ${perSeg && labels.length ? `<p class="note" style="margin:2px 0 6px">이 녹음의 화자</p><div class="chips" id="spk-labels" style="padding:0;flex-wrap:wrap">${labels.map((l) => `<button class="chip" data-l="${esc(l)}">${esc(speakerNameOf(l, rec.speakerNames || {}) || l)}</button>`).join("")}</div>` : ""}
-      <div class="field" style="margin-top:${perSeg && labels.length ? 12 : 0}px"><label>${perSeg ? "이 문장의 화자 이름" : "이름"}</label>
+    body: `<div class="spk-sheet">${perSeg ? `<div class="spk-mode">문장 하나만 바꿉니다 · 다른 문장은 그대로</div>` : ""}
+      ${perSeg && labels.length ? `<p class="note" style="margin:2px 0 6px">이 녹음의 화자</p><div class="chips" id="spk-labels" style="padding:0;flex-wrap:wrap">${labels.map((l) => `<button class="chip" data-l="${esc(l)}"><span class="chip-play" aria-hidden="true">▶</span>${esc(speakerNameOf(l, rec.speakerNames || {}) || l)}</button>`).join("")}</div>` : ""}
+      <div id="spk-voice" style="margin-top:${perSeg && labels.length ? 10 : 2}px">${voicePreviewHTML(rec, label || "", { title: perSeg ? "이 화자의 대표 목소리" : "대표 목소리" })}</div>
+      <div class="field" style="margin-top:${perSeg && labels.length ? 12 : 10}px"><label>${perSeg ? "이 문장의 화자 이름" : "이름"}</label>
         <input id="spk-input" type="text" value="${esc(cur)}" placeholder="예: 김윤찬" autocomplete="off" autocapitalize="off">
       </div>
       ${people.length ? `<p class="note" style="margin:2px 0 6px">${perSeg ? "골라 붙이기" : "이미 붙인 이름"}</p><div class="chips" id="spk-people" style="padding:0;flex-wrap:wrap">${people.map((n) => `<button class="chip" data-n="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
       <button class="btn btn-primary btn-block" id="spk-save" style="margin-top:14px">${perSeg ? "이 문장에 붙이기" : "저장"}</button>
       ${cur ? `<button class="btn btn-ghost btn-block" id="spk-clear" style="margin-top:8px">${perSeg ? "이 문장 지정 해제" : "이름 지우기"}</button>` : ""}
-      ${perSeg && label ? `<button class="btn btn-ghost btn-block" id="spk-all" style="margin-top:8px">'${esc(speakerNameOf(label, rec.speakerNames || {}) || label)}' 문장 ${count}개 전부 바꾸기</button>` : ""}`,
+      ${perSeg && label ? `<button class="btn btn-ghost btn-block" id="spk-all" style="margin-top:8px">'${esc(speakerNameOf(label, rec.speakerNames || {}) || label)}' 문장 ${count}개 전부 바꾸기</button>` : ""}</div>`,
   });
   $$("#spk-people .chip", sheet).forEach((b) => b.addEventListener("click", () => {
     const input = $("#spk-input", sheet);
@@ -2585,8 +2595,17 @@ function openSpeakerNameSheet(rec, label, { segIndex = null, segStart = null } =
   }));
   $$("#spk-labels .chip", sheet).forEach((b) => b.addEventListener("click", () => {
     const input = $("#spk-input", sheet);
-    if (input) { input.value = speakerNameOf(b.dataset.l, rec.speakerNames || {}) || b.dataset.l; input.focus(); }
+    if (input) input.value = speakerNameOf(b.dataset.l, rec.speakerNames || {}) || b.dataset.l;   // 키보드가 올라와 시트를 덮지 않게 포커스는 주지 않는다
+    /* v1.9: 화자를 누르면 그 화자의 대표 문장을 바로 들려준다 — 듣고 나서 이름을 정할 수 있게 */
+    const box = $("#spk-voice", sheet);
+    if (box) {
+      box.innerHTML = voicePreviewHTML(rec, b.dataset.l, { title: "이 화자의 대표 목소리" });
+      wireVoicePreview(box, rec);
+      const first = $(".vr-row", box);
+      if (first) playVoicePreview(rec, { start: Number(first.dataset.vpStart), end: Number(first.dataset.vpEnd) }, { row: first }).catch(() => {});
+    }
   }));
+  wireVoicePreview(sheet, rec);
   const apply = async (name) => {
     const btn = $("#spk-save", sheet);
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
@@ -2651,16 +2670,7 @@ async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().
      한 문장만 지정해도 그 구간이 들어가므로, 다음 녹음부터 같은 목소리를 자동으로 붙일 수 있다. */
   /* 목소리 색인이 자동으로 붙인 이름(speakerAuto)은 학습에 넣지 않는다 —
      자동 추정이 색인에 다시 학습되면 틀린 이름이 스스로 강화된다(클로드 검토). */
-  data.speaker_assignments = mappedSegs
-    .filter((s) => s.speaker && !s.speakerAuto && !/^화자\s*\d*$/.test(s.speaker) && Number.isFinite(Number(s.start)))
-    .slice(0, 400)
-    .map((s, n, arr) => {
-      const start = Number(s.start) || 0;
-      /* 끝 시각이 없으면 다음 문장 시작(없으면 +15초)까지를 그 사람의 목소리 구간으로 본다 */
-      const nextStart = arr.slice(n + 1).map((x) => Number(x.start)).filter((v) => Number.isFinite(v) && v > start).sort((a, b) => a - b)[0];
-      const end = s.end != null ? Number(s.end) : (nextStart != null ? nextStart : start + 15);
-      return { i: s.i, start, end, name: s.speaker, label: s.speakerLabel || "" };
-    });
+  data.speaker_assignments = speakerAssignmentsOf(mappedSegs);
   data.speaker_assignments_updated_at = updatedAt;
   const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
   if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
@@ -2707,6 +2717,222 @@ async function fetchAudioBlob(fileId) {
   if (!res.ok) throw new Error("오디오를 내려받지 못했습니다 (" + res.status + ")");
   return res.blob();
 }
+
+/* ── 화자 대표 목소리 미리듣기 (v1.9) ─────────────────────────────
+   David님 11/30: "화자를 클릭하면 목소리가 나와야지 … 대표목소리나 문장 들어보고 정할 수 있게".
+   이름을 붙이기 전에 그 화자의 대표 문장 1~3개를 그 자리에서 재생한다.
+   · 오디오는 드라이브에서 한 번만 받아(audioCache) 시트 안에서 구간만 재생
+   · 같은 버튼을 다시 누르면 정지, 시트를 닫으면 확실히 멈춘다(iOS 에서 소리가 남지 않게)
+   · 원본 하나가 30분 단위로 나뉜 기록이라 start/end 는 그 파일 안의 시각이다 */
+const vp = { audio: null, url: null, fileId: null, seg: null, btn: null, row: null, timer: null };
+let _vpToken = 0;
+const VP_PLAY_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" style="margin-left:1px"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>';
+const VP_PAUSE_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>';
+
+function paintVoicePreview(mode) {
+  const { btn, row } = vp;
+  const playing = mode === "playing";
+  if (btn) {
+    btn.dataset.state = mode;
+    btn.innerHTML = mode === "loading" ? '<span class="spinner"></span>' : playing ? VP_PAUSE_ICON : VP_PLAY_ICON;
+    btn.setAttribute("aria-pressed", playing ? "true" : "false");
+    btn.setAttribute("aria-busy", mode === "loading" ? "true" : "false");
+  }
+  if (row) {
+    row.dataset.playing = playing ? "1" : "0";
+    row.setAttribute("aria-pressed", playing ? "true" : "false");
+    row.setAttribute("aria-busy", mode === "loading" ? "true" : "false");
+    const ic = $(".vr-ic", row);
+    if (ic) ic.innerHTML = playing ? "❚❚" : "▶";
+  }
+}
+
+function stopVoicePreview() {
+  _vpToken++;
+  clearTimeout(vp.timer);
+  vp.timer = null;
+  const a = vp.audio;
+  if (a) {
+    try { a.pause(); } catch {}
+    a.onended = null; a.ontimeupdate = null; a.onloadedmetadata = null; a.onerror = null;
+    try { a.removeAttribute("src"); a.load(); } catch {}
+  }
+  if (vp.url) { try { URL.revokeObjectURL(vp.url); } catch {} }
+  vp.url = null; vp.fileId = null; vp.seg = null;
+  paintVoicePreview("idle");
+  vp.btn = null; vp.row = null;
+}
+
+/* seg = { start, end } (초). 같은 구간을 다시 누르면 정지 */
+/* 아주 짧은 무음 WAV — iOS 에서 '이 오디오 요소는 사용자 제스처로 열렸다'를 한 번 표시해 둔다.
+   Drive 에서 Blob 을 받는 동안(수백 ms~수 초) 제스처가 끊겨 첫 play() 가 막히는 것을 막는다. */
+const VP_SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+
+function primeVoiceAudio(a) {
+  if (!a || a.dataset.unlocked === "1") return null;
+  try {
+    a.src = VP_SILENCE;
+    const p = a.play();
+    return new Promise((res) => {
+      let done = false;
+      const fin = () => {
+        if (done) return;
+        done = true;
+        try { a.pause(); } catch {}
+        try { a.currentTime = 0; } catch {}
+        a.dataset.unlocked = "1";
+        res();
+      };
+      Promise.resolve(p).then(() => setTimeout(fin, 50)).catch(fin);
+      setTimeout(fin, 500);
+    });
+  } catch { return null; }
+}
+
+/* metadata 를 기다린다 — 못 기다리면 null(그 상태로 재생하면 0초부터 트는 사고가 난다) */
+function waitAudioMeta(a, ms = 5000) {
+  return new Promise((res) => {
+    if (a.readyState >= 1) return res(true);
+    let done = false;
+    const fin = (ok) => { if (done) return; done = true; a.onloadedmetadata = null; a.onerror = null; res(ok); };
+    a.onloadedmetadata = () => fin(true);
+    a.onerror = () => fin(false);
+    setTimeout(() => fin(false), ms);
+  });
+}
+
+/* currentTime 을 옮긴 뒤 실제로 그 자리에 섰는지 확인 (분할 파일·iOS 에서 조용히 실패하는 경우) */
+async function seekAudio(a, at, ms = 1600) {
+  /* iOS 는 Blob m4a 의 duration 을 Infinity 로 두고 seek 을 막는 경우가 있다 —
+     메인 플레이어와 같은 방법(끝으로 한 번 이동)으로 길이를 확정한 뒤 다시 찾는다. */
+  if (!isFinite(a.duration) || a.duration <= 0) {
+    try { a.currentTime = 1e7; } catch {}
+    await new Promise((r) => {
+      const f = () => { a.removeEventListener("durationchange", f); r(); };
+      a.addEventListener("durationchange", f);
+      setTimeout(r, 800);
+    });
+    try { a.currentTime = 0; } catch {}
+  }
+  return new Promise((res) => {
+    let done = false;
+    const fin = (ok) => { if (done) return; done = true; a.onseeked = null; res(ok); };
+    try { a.currentTime = at; } catch { return fin(false); }
+    if (Math.abs(a.currentTime - at) < 0.35) {
+      /* 이미 그 자리 — seeked 가 오지 않을 수 있다 */
+      setTimeout(() => fin(true), 60);
+      return;
+    }
+    a.onseeked = () => fin(true);
+    setTimeout(() => fin(Math.abs(a.currentTime - at) < 1.2), ms);
+  });
+}
+
+async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
+  const wasPlaying = !!vp.seg && !!vp.audio && !vp.audio.paused
+    && Math.abs(Number(vp.seg.start) - Number(seg?.start)) < 0.01 && vp.row === row && vp.btn === btn;
+  stopVoicePreview();
+  if (wasPlaying) return;
+  if (!rec || !seg) return;
+  if (S.mode !== "live" || !rec.audioId) { toast("이 기록에는 오디오 파일이 없습니다"); return; }
+  /* 녹음 중에 스피커로 들으면 소리가 마이크로 다시 들어가 VAD·말한 구간·전사가 오염된다 */
+  if (S.recorder.state !== "idle") {
+    toast("녹음 중에는 미리듣기를 할 수 없습니다 · 녹음을 멈추고 들어보세요", 3200);
+    return;
+  }
+  const token = ++_vpToken;
+  vp.btn = btn; vp.row = row;
+  paintVoicePreview("loading");
+  try {
+    try { S.player?.audio?.pause(); } catch {}
+    const a = vp.audio || (vp.audio = new Audio());
+    a.preload = "auto";
+    a.setAttribute("playsinline", "");
+    /* iOS: Blob 을 받기 전에 같은 제스처 안에서 요소를 먼저 열어 둔다 */
+    const unlock = primeVoiceAudio(a);
+    if (vp.fileId !== rec.audioId || !a.src) {
+      let blob = audioCache.get(rec.audioId);
+      if (!blob) {
+        blob = await drive.audioBlob(rec.audioId, { name: rec.audioName || "" });
+        rememberAudio(rec.audioId, blob);
+      }
+      if (token !== _vpToken) return;
+      if (unlock) await unlock;
+      if (token !== _vpToken) return;
+      if (vp.url) { try { URL.revokeObjectURL(vp.url); } catch {} }
+      vp.url = URL.createObjectURL(blob);
+      vp.fileId = rec.audioId;
+      a.src = vp.url;
+    }
+    if (unlock) await unlock;
+    if (token !== _vpToken) return;
+    const metaOk = await waitAudioMeta(a);
+    if (token !== _vpToken) return;
+    if (!metaOk) throw new Error("오디오를 준비하지 못했습니다 · 다시 눌러 주세요");
+    const start = Math.max(0, Number(seg.start) || 0);
+    const rawEnd = Number(seg.end);
+    const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : null;
+    let end = Math.max(start + 0.6, Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 5);
+    end = Math.min(end, start + 12);                       // 너무 길게 틀지 않는다
+    if (dur) end = Math.min(end, dur);
+    const at = Math.max(0, start - 0.2);
+    const seekOk = await seekAudio(a, at);
+    if (token !== _vpToken) return;
+    if (!seekOk) throw new Error("그 문장 위치로 이동하지 못했습니다 · 다시 눌러 주세요");
+    const finish = () => {
+      if (token !== _vpToken) return;
+      clearTimeout(vp.timer);
+      try { a.pause(); } catch {}
+      vp.seg = null;
+      paintVoicePreview("idle");
+    };
+    a.onended = finish;
+    /* timeupdate 는 250ms 간격이라 끝에서 살짝 일찍 끊고, 타이머로도 한 번 더 막는다 */
+    a.ontimeupdate = () => { if (a.currentTime >= end - 0.25) finish(); };
+    vp.seg = { start, end };
+    await a.play();
+    if (token !== _vpToken) { try { a.pause(); } catch {} return; }
+    clearTimeout(vp.timer);
+    vp.timer = setTimeout(finish, Math.max(400, (end - at) * 1000 + 600));
+    paintVoicePreview("playing");
+  } catch (e) {
+    if (token !== _vpToken) return;
+    paintVoicePreview("idle");
+    vp.btn = null; vp.row = null;
+    toast(e?.message || "목소리를 재생하지 못했습니다");
+  }
+}
+
+/* 시트 안 '대표 목소리' 목록 — 문장 텍스트와 ▶ 를 함께 보여 준다 */
+function voicePreviewHTML(rec, label, { title = "대표 목소리" } = {}) {
+  if (!rec || S.mode !== "live") {
+    return `<p class="vr-hint">데모 · 실제 녹음에서는 대표 문장을 듣고 화자를 고를 수 있습니다.</p>`;
+  }
+  if (!rec.audioId) return `<p class="vr-hint">이 기록에는 오디오 파일이 없습니다.</p>`;
+  const name = speakerNameOf(label, rec.speakerNames || {});
+  const reps = representativeSegments(rec.segments || [], { label: label ?? "", name, limit: 3 });
+  if (!reps.length) return `<p class="vr-hint">이 화자의 문장이 아직 없습니다.</p>`;
+  return `<p class="note" style="margin:2px 0 6px">${esc(title)} <span style="color:var(--muted-2)">· 눌러서 들어보세요</span></p>
+    <div class="voice-reps" data-vp-label="${esc(label ?? "")}">${reps.map((r) => `<button class="vr-row" type="button" aria-pressed="false" data-vp-start="${r.start}" data-vp-end="${r.end}">
+      <span class="vr-ic" aria-hidden="true">▶</span><span class="vr-t">${fmtClock(r.start)}</span><span class="vr-x">${esc(r.text)}</span>
+    </button>`).join("")}</div>`;
+}
+
+function wireVoicePreview(root, rec) {
+  $$(".vr-row", root).forEach((row) => row.addEventListener("click", () => {
+    const seg = { start: Number(row.dataset.vpStart), end: Number(row.dataset.vpEnd) };
+    playVoicePreview(rec, seg, { row }).catch(() => {});
+  }));
+}
+
+/* 라벨 하나의 대표 목소리 버튼 — 상세 화자 목록의 ▶ */
+function playLabelPreview(rec, label, btn) {
+  const name = speakerNameOf(label, rec.speakerNames || {});
+  const reps = representativeSegments(rec.segments || [], { label: label ?? "", name, limit: 1 });
+  if (!reps.length) { toast("이 화자의 문장이 아직 없습니다"); return; }
+  playVoicePreview(rec, reps[0], { btn }).catch(() => {});
+}
+
 
 function setupPlayer(rec, opts = {}) {
   const audio = new Audio();
@@ -2766,10 +2992,13 @@ function setupPlayer(rec, opts = {}) {
     return loading;
   };
 
-  const playNow = () => audio.play().then(() => setPlaying(true)).catch((e) => {
-    setStatus("재생할 수 없습니다 · " + (e?.name === "NotSupportedError" ? "이 기기에서 재생할 수 없는 형식입니다" : (e?.message || "오류")), "error");
-    setPlaying(false);
-  });
+  const playNow = () => {
+    stopVoicePreview();                     // 메인 재생과 미리듣기는 동시에 틀지 않는다(v1.9)
+    return audio.play().then(() => setPlaying(true)).catch((e) => {
+      setStatus("재생할 수 없습니다 · " + (e?.name === "NotSupportedError" ? "이 기기에서 재생할 수 없는 형식입니다" : (e?.message || "오류")), "error");
+      setPlaying(false);
+    });
+  };
 
   const ensureThen = (fn) => { load().then(() => fn()).catch(() => {}); };
 
@@ -2903,6 +3132,7 @@ function openSheet({ title = "", sub = "", body = "", foot = "", tall = false, o
     <div class="sheet-body">${body}</div>
     ${foot ? `<div class="sheet-foot">${foot}</div>` : ""}`;
   root.append(backdrop, sheet);
+  syncSheetOpen();                                  // 떠 있는 배너·칩을 시트 아래로 내린다(v1.9)
   requestAnimationFrame(() => { backdrop.classList.add("show"); sheet.classList.add("show"); });
 
   const close = () => closeSheet();
@@ -2932,6 +3162,7 @@ let _sheetClearTimer = null;
 function closeSheet(immediate = false) {
   S.player?.stop?.();
   S.player = null;
+  stopVoicePreview();
   const root = $("#sheet-root");
   const sheet = root.querySelector(".sheet");
   const backdrop = root.querySelector(".sheet-backdrop");
@@ -2939,12 +3170,19 @@ function closeSheet(immediate = false) {
   if (sheet) { try { sheet._onClose?.(); } catch (e) { console.warn(e); } }
   // 닫힌 시트를 계속 '열려 있는 시트'로 참조하면 엎어 녹음·예약 녹음이 영영 막힌다
   S.sheet = null;
-  if (!sheet) { if (immediate) root.innerHTML = ""; return; }
-  if (immediate) { root.innerHTML = ""; return; }
+  if (!sheet) { if (immediate) root.innerHTML = ""; syncSheetOpen(); return; }
+  if (immediate) { root.innerHTML = ""; syncSheetOpen(); return; }
   sheet.style.transform = "";
   sheet.classList.remove("show");
   backdrop?.classList.remove("show");
-  _sheetClearTimer = setTimeout(() => { root.innerHTML = ""; }, 260);
+  _sheetClearTimer = setTimeout(() => { root.innerHTML = ""; syncSheetOpen(); }, 260);
+}
+
+/* 시트가 실제로 떠 있는지로 '떠 있는 바 숨김'을 정한다 —
+   시트가 겹쳐 열리거나 닫힘 애니메이션 중이어도 클래스가 어긋나지 않게(v1.9, 클로드 검토) */
+function syncSheetOpen() {
+  const root = $("#sheet-root");
+  document.body.classList.toggle("sheet-open", !!(root && root.querySelector(".sheet")));
 }
 
 /* ────────────────────────────────── 설정 ── */

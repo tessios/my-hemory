@@ -132,6 +132,10 @@ test("문장별 지정이 드라이브 JSON 에 저장되고 동기화 때 재�
   assert.match(appSrc, /store\.putRecords\(\[rec\]\)/, "기기에도 남긴다");
 });
 
-test("버전은 1.8.x", () => {
-  assert.match(ver.version, /^1\.8\.\d+$/);
+test("버전은 세 파일(version.json·서비스워커·config)이 같은 값을 가리킨다", () => {
+  // 특정 버전 번호를 고정하면 다음 배포(예: 1.10.0)에서 깨진다 — '함께 올라갔는지'만 본다.
+  const sw = readFileSync(join(root, "sw.js"), "utf8");
+  assert.ok(sw.includes(`hemory-v${ver.version}`));
+  const cfg = readFileSync(join(root, "js", "config.js"), "utf8");
+  assert.match(cfg, new RegExp(`version:\\s*"${ver.version.replace(/\./g, "\\.")}"`));
 });

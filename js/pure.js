@@ -506,6 +506,99 @@ export function speakerRows(segments = [], speakers = [], names = {}) {
   return [...rows.values()].sort((a, b) => b.count - a.count || a.order - b.order);
 }
 
+/* ── 대표 목소리 미리듣기 (v1.9) ────────────────────────────────
+   화자 이름을 붙이기 전에 '화자 1'이 누구인지 귀으로 확인할 수 있게,
+   그 화자의 문장 중 듣기 좋은 것 1~3개를 고른다.
+   · 너무 짧은 문장(1.5초 미만)은 목소리를 알아보기 어렵다
+   · 너무 긴 문장(20초 초과)은 확인하기에 지루하다 — 점수를 깎는다
+   · 말이 끝난 문장(마침표·물음표)을 살짝 우대한다
+   반환: [{ i, start, end, dur, text, score }] — start 오름차순 */
+/* ── 대표 목소리 미리듣기 (v1.9) ────────────────────────────────
+   화자 이름을 붙이기 전에 '화자 1'이 누구인지 귀으로 확인할 수 있게,
+   그 화자의 문장 중 듣기 좋은 것 1~3개를 고른다.
+   · 3~10초를 가장 좋게 본다. 너무 짧으면 목소리를 알아보기 어렵고,
+     너무 길면 화자 경계가 섞였을 가능성이 크다(클로드 검토).
+   · 말이 끝난 문장(마침표·물음표)과 글자 수가 충분한 문장을 살짝 우대한다.
+   · 문장 하나만 다른 이름으로 지정된 문장(speakerPinned)은 그 라벨의 대표에서 뺀다
+     — 엉뚱한 사람의 목소리가 나오지 않게(클로드 검토).
+   · 3개를 고를 때는 시간대가 붙어 있지 않게 고른다(연속된 짧은 주고받음 방지).
+   반환: [{ i, start, end, dur, text, score }] — start 오름차순 */
+export function representativeSegments(segments = [], { label = null, name = "", limit = 3 } = {}) {
+  const want = label == null ? null : String(label);
+  const wantName = normName(name || "");
+  const list = Array.isArray(segments) ? segments : [];
+  const starts = list.map((x) => Number(x?.start)).filter((v) => Number.isFinite(v));
+  const out = [];
+  list.forEach((s, n) => {
+    const text = String(s?.text || "").replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const start = Number(s?.start);
+    if (!Number.isFinite(start) || start < 0) return;
+    if (want != null) {
+      const lb = String(s?.speakerLabel ?? s?.speaker ?? "");
+      if (lb !== want) return;
+      /* 이 문장만 다른 이름으로 지정돼 있으면 라벨 대표가 아니다 */
+      if (s?.speakerPinned && normName(s.speaker || "") !== wantName) return;
+    }
+    let end = Number(s?.end);
+    if (!Number.isFinite(end) || end <= start) {
+      const next = starts.filter((v) => v > start).sort((a, b) => a - b)[0];
+      end = next != null ? next : start + Math.min(12, Math.max(3, text.length / 7));
+    }
+    const dur = Math.max(0.2, end - start);
+    let score = Math.min(dur, 8);
+    if (dur > 10) score -= (dur - 10) * 0.6;       // 긴 구간은 경계가 섞였을 수 있다
+    if (dur < 2.5) score *= 0.45;                   // 짧은 감탄사는 목소리를 알기 어렵다
+    if (dur < 1.5) score *= 0.5;
+    score += Math.min(text.length, 60) / 20;         // 말이 충분한 문장
+    if (text.length < 6) score *= 0.45;
+    const cps = text.length / dur;
+    if (cps < 0.8) score *= 0.7;                     // 거의 무음이거나 환각 문장
+    if (/[?!.。？！]$/.test(text)) score += 0.3;
+    out.push({ i: s?.i ?? n, start, end, dur, text, score });
+  });
+  /* 같은 말이 여러 번 나오면 한 번만 */
+  const seen = new Set();
+  const uniq = out.filter((x) => {
+    const k = x.text.slice(0, 40);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  uniq.sort((a, b) => b.score - a.score || a.start - b.start);
+  /* 점수 순으로 고르되, 이미 고른 문장과 3초 안에 붙은 후보는 뒤로 미룬다 */
+  const picked = [];
+  const far = [];
+  for (const c of uniq) {
+    if (picked.length >= Math.max(1, limit)) break;
+    if (picked.some((p) => Math.abs(p.start - c.start) < 3)) { far.push(c); continue; }
+    picked.push(c);
+  }
+  for (const c of far) {
+    if (picked.length >= Math.max(1, limit)) break;
+    picked.push(c);
+  }
+  return picked.sort((a, b) => a.start - b.start);
+}
+
+/* 앱이 붙인 이름 → 파이프라인 학습용 구간 목록 (v1.9에서 pure 로 분리)
+   · 라벨 단위(화자 1 전체)든 문장 단위(이 문장만)든, applySpeakerNames 를 거친 세그먼트는
+     같은 모양(speaker=이름, speakerAuto=false)이므로 둘 다 여기로 들어온다.
+   · 목소리 색인이 자동으로 붙인 이름(speakerAuto)은 제외 — 자동 추정이 색인에 다시 학습되면
+     틀린 이름이 스스로 강화된다. */
+export function speakerAssignmentsOf(segments = [], { limit = 400 } = {}) {
+  const rows = (segments || [])
+    .filter((s) => s && s.speaker && !s.speakerAuto && !/^화자\s*\d*$/.test(s.speaker) && Number.isFinite(Number(s.start)))
+    .slice(0, limit);
+  return rows.map((s, n, arr) => {
+    const start = Number(s.start) || 0;
+    /* 끝 시각이 없으면 다음 문장 시작(없으면 +15초)까지를 그 사람의 목소리 구간으로 본다 */
+    const nextStart = arr.slice(n + 1).map((x) => Number(x.start)).filter((v) => Number.isFinite(v) && v > start).sort((a, b) => a - b)[0];
+    const end = s.end != null ? Number(s.end) : (nextStart != null ? nextStart : start + 15);
+    return { i: s.i, start, end, name: s.speaker, label: s.speakerLabel || "" };
+  });
+}
+
 /* 표시용 매핑 적용 — 세그먼트의 speaker 를 표시 이름으로 바꾼 사본과 화자 목록을 돌려준다.
    ★ 문장별 지정(segMap)이 라벨 이름보다 우선한다 — 다자 대화를 문장마다 나눠 붙일 수 있게. */
 export function applySpeakerNames(segments = [], names = {}, segMap = {}, spans = null, auto = null) {

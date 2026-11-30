@@ -18,7 +18,7 @@ const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 test("버전 — version.json·서비스워커·config 가 함께 올라간다", () => {
   // v1.8.9 이후: 특정 버전을 고정하면 다음 배포에서 이 테스트가 깨지므로,
   //   세 파일이 '같은 버전'을 가리키는지를 본다(올릴 때 하나라도 빠지면 실패).
-  assert.match(ver.version, /^1\.8\.\d+$/);
+  assert.match(ver.version, /^1\.\d+\.\d+$/);
   const sw = readFileSync(join(root, "sw.js"), "utf8");
   assert.ok(sw.includes(`hemory-v${ver.version}`), sw.match(/hemory-v[\d.]+/)?.[0]);
   const cfg = readFileSync(join(root, "js", "config.js"), "utf8");

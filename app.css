@@ -215,6 +215,24 @@ input,textarea{font:inherit;color:inherit}
   transition:background .15s,color .15s;
 }
 .chip.on{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:700}
+.chip-play{display:inline-block;margin-right:3px;font-size:9px;color:var(--acc);vertical-align:1px}
+
+/* v1.9 — 화자 대표 목소리 미리듣기 */
+.spk-item{display:flex;align-items:stretch;gap:8px}
+.spk-item .spk-row{flex:1;min-width:0}
+.spk-play{flex:0 0 auto;width:44px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);color:var(--acc);display:grid;place-items:center;transition:background .15s,color .15s}
+.spk-play:active{background:rgba(201,239,92,.12)}
+.spk-play[data-state="playing"]{background:var(--acc);color:var(--acc-ink);border-color:var(--acc)}
+.voice-reps{display:flex;flex-direction:column;gap:6px;margin:2px 0}
+.vr-row{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:8px 10px;border:1px solid var(--line);border-radius:11px;background:rgba(255,255,255,.03);font-size:12.5px;line-height:1.45;color:var(--ink-2)}
+.vr-row:active{background:rgba(255,255,255,.07)}
+.vr-ic{flex:0 0 auto;width:22px;height:22px;border-radius:50%;background:rgba(201,239,92,.14);color:var(--acc);display:grid;place-items:center;font-size:9px;line-height:1}
+.vr-row[data-playing="1"]{border-color:rgba(201,239,92,.5);background:rgba(201,239,92,.08);color:var(--ink)}
+.vr-row[data-playing="1"] .vr-ic{background:var(--acc);color:var(--acc-ink)}
+.vr-t{flex:0 0 auto;font-size:10.5px;color:var(--muted-2);font-variant-numeric:tabular-nums}
+.vr-x{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.vr-hint{font-size:11.5px;color:var(--muted-2);margin:2px 0}
+.spk-sheet{padding:0 16px}
 
 /* ── 목록/피드 ─────────────────────────────── */
 .list{padding:6px 12px 0}
@@ -357,6 +375,9 @@ input,textarea{font:inherit;color:inherit}
 /* ── 시트 ──────────────────────────────────── */
 .sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:30;opacity:0;transition:opacity .24s}
 .sheet-backdrop.show{opacity:1}
+/* v1.9 — 시트·모달이 열려 있는 동안 떠 있는 바는 시트를 가리지 않는다(IMG_7442)
+   z-index 를 시트(30) 아래로 내리고, 짧은 시트 위로 삐져나오지 않도록 함께 숨긴다. */
+body.sheet-open .auto-bar,body.sheet-open .conn-bar,body.sheet-open .del-bar,body.sheet-open .flip-chip{opacity:0;pointer-events:none}
 .sheet{
   position:fixed;left:0;right:0;bottom:0;z-index:31;max-width:480px;margin:0 auto;
   background:var(--bg-2);border:1px solid var(--line-2);border-bottom:0;
@@ -447,7 +468,7 @@ input,textarea{font:inherit;color:inherit}
 .sw:disabled{opacity:.4}
 
 /* 뒤집어 녹음 — 상태 칩(타임라인) */
-.flip-chip{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--sb) + 76px);z-index:64;display:inline-flex;align-items:center;gap:7px;padding:8px 13px;border-radius:999px;background:rgba(20,24,26,.96);border:1px solid var(--line-2);color:var(--ink);font-size:11.5px;line-height:1;box-shadow:0 8px 24px rgba(0,0,0,.5);animation:fade .25s var(--ease);max-width:calc(100% - 32px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.flip-chip{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--sb) + 76px);z-index:27;display:inline-flex;align-items:center;gap:7px;padding:8px 13px;border-radius:999px;background:rgba(20,24,26,.96);border:1px solid var(--line-2);color:var(--ink);font-size:11.5px;line-height:1;box-shadow:0 8px 24px rgba(0,0,0,.5);animation:fade .25s var(--ease);max-width:calc(100% - 32px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .flip-chip[hidden]{display:none}
 .flip-chip .fc-dot{width:7px;height:7px;border-radius:50%;background:var(--muted-2);flex:0 0 auto}
 .flip-chip[data-state="ready"] .fc-dot{background:var(--acc)}
@@ -471,7 +492,7 @@ input,textarea{font:inherit;color:inherit}
 .flip-verdict[data-pose="down"]{background:var(--acc);color:var(--acc-ink)}
 
 /* 예약 녹음 배너 */
-.auto-bar{position:fixed;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:456px;bottom:calc(var(--sb) + 76px);z-index:70;display:flex;align-items:center;gap:10px;padding:11px 14px;background:var(--surface-3);color:var(--ink);border:1px solid var(--line-2);border-radius:14px;box-shadow:0 10px 28px rgba(0,0,0,.5)}
+.auto-bar{position:fixed;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:456px;bottom:calc(var(--sb) + 76px);z-index:25;display:flex;align-items:center;gap:10px;padding:11px 14px;background:var(--surface-3);color:var(--ink);border:1px solid var(--line-2);border-radius:14px;box-shadow:0 10px 28px rgba(0,0,0,.5)}
 .auto-bar[hidden]{display:none}
 .ab-dot{width:8px;height:8px;border-radius:50%;background:var(--acc);animation:sopulse 1.6s infinite;flex:0 0 auto}
 .ab-main{flex:1;min-width:0}
@@ -489,7 +510,7 @@ input,textarea{font:inherit;color:inherit}
 /* Google 연결이 필요할 때만 나오는 막대 */
 .conn-bar{
   position:fixed;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:456px;
-  bottom:calc(var(--sb) + 62px);z-index:65;display:flex;align-items:center;gap:9px;
+  bottom:calc(var(--sb) + 62px);z-index:24;display:flex;align-items:center;gap:9px;
   padding:10px 14px;background:var(--surface-3);color:var(--ink);border:1px solid var(--line-2);border-radius:13px;text-align:left;font-size:12px;line-height:1.35;
   box-shadow:0 10px 26px rgba(0,0,0,.5);animation:fade .25s var(--ease);
 }
@@ -539,7 +560,7 @@ input,textarea{font:inherit;color:inherit}
 /* ── 선택 삭제 · 복구 배너 ─────────────────── */
 .del-bar{
   position:fixed;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:456px;
-  bottom:calc(var(--sb) + 76px);z-index:72;display:flex;align-items:center;gap:8px;
+  bottom:calc(var(--sb) + 76px);z-index:26;display:flex;align-items:center;gap:8px;
   padding:10px 12px;background:var(--surface-3);color:var(--ink);border:1px solid var(--line-2);border-radius:14px;box-shadow:0 10px 28px rgba(0,0,0,.5);
 }
 .del-bar[hidden]{display:none}
