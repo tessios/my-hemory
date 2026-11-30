@@ -1393,6 +1393,7 @@ function bindGlobal() {
     if (document.visibilityState === "hidden") {
       rescueRecording("hidden");
       markBackgrounded();          // 스트림은 그대로 들고 간다(대여 유지)
+      if (vp.seg) stopVoicePreview();   // 화면 잠금·앱 전환에서 미리듣기가 남지 않게(v1.9)
     } else {
       renderAutoBar(); resumeConnection();
       scheduleResume();
@@ -2828,6 +2829,19 @@ async function seekAudio(a, at, ms = 1600) {
   });
 }
 
+/* 같은 파일을 연달아 누를 때 다운로드가 겹치지 않게 한 번만 받는다(클로드·제미나이 검토) */
+let _vpLoading = null;
+function loadPreviewBlob(rec) {
+  const cached = audioCache.get(rec.audioId);
+  if (cached) return Promise.resolve(cached);
+  if (_vpLoading && _vpLoading.fileId === rec.audioId) return _vpLoading.promise;
+  const promise = drive.audioBlob(rec.audioId, { name: rec.audioName || "" })
+    .then((b) => { rememberAudio(rec.audioId, b); return b; })
+    .finally(() => { if (_vpLoading && _vpLoading.promise === promise) _vpLoading = null; });
+  _vpLoading = { fileId: rec.audioId, promise };
+  return promise;
+}
+
 async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
   const wasPlaying = !!vp.seg && !!vp.audio && !vp.audio.paused
     && Math.abs(Number(vp.seg.start) - Number(seg?.start)) < 0.01 && vp.row === row && vp.btn === btn;
@@ -2851,11 +2865,7 @@ async function playVoicePreview(rec, seg, { btn = null, row = null } = {}) {
     /* iOS: Blob 을 받기 전에 같은 제스처 안에서 요소를 먼저 열어 둔다 */
     const unlock = primeVoiceAudio(a);
     if (vp.fileId !== rec.audioId || !a.src) {
-      let blob = audioCache.get(rec.audioId);
-      if (!blob) {
-        blob = await drive.audioBlob(rec.audioId, { name: rec.audioName || "" });
-        rememberAudio(rec.audioId, blob);
-      }
+      const blob = await loadPreviewBlob(rec);
       if (token !== _vpToken) return;
       if (unlock) await unlock;
       if (token !== _vpToken) return;

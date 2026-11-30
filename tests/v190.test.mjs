@@ -217,8 +217,17 @@ test("앱 — 학습 재료를 pure 함수로 만들어 라벨/문장 지정이 
   assert.match(appSrc, /data\.speaker_assignments = speakerAssignmentsOf\(mappedSegs\)/);
 });
 
+test("앱 — 화면이 가려지면(잠금·앱 전환) 미리듣기를 멈춘다", () => {
+  assert.match(appSrc, /if \(vp\.seg\) stopVoicePreview\(\)/);
+});
+
+test("앱 — 같은 파일을 연달아 누를 때 다운로드가 겹치지 않는다", () => {
+  assert.match(appSrc, /let _vpLoading = null;/);
+  assert.match(appSrc, /if \(_vpLoading && _vpLoading\.fileId === rec\.audioId\) return _vpLoading\.promise;/);
+});
+
 /* ── ④ 버전 ─────────────────────────────────────────────── */
 test("버전 1.9.0 — version.json·config 가 일치", () => {
-  assert.equal(ver.version, "1.9.0");
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.0"/);
+  assert.equal(ver.version, "1.9.1");
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.1"/);
 });
