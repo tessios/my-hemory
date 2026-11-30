@@ -4,7 +4,7 @@ import { drive, AuthError } from "./drive.js";
 import { store } from "./store.js";
 import { buildIndex, search as doSearch, evidence, keywords, highlight } from "./search.js";
 import { ask as askGemini, transcribe as geminiTranscribe, hasGemini } from "./qa.js";
-import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, acquireMic, releaseMic, micStatus, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead } from "./record.js";
+import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, acquireMic, releaseMic, reopenMic, micStatus, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead } from "./record.js";
 import { FlipWatcher } from "./flip.js";
 import { flipBootPlan, resumePlan, RESUME_GAP_MS } from "./flow.js";
 import {
@@ -17,7 +17,7 @@ import {
   setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
 } from "./pure.js";
-import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue } from "./lifecycle.js";
+import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel } from "./lifecycle.js";
 import {
   $, $$, esc, fmtClock, fmtDuration, fmtDay, fmtTime, dayKey, fmtMoment,
   toast, haptic, debounce, uid, stamp, localSettings, saveSettings,
@@ -40,7 +40,7 @@ const S = {
   day: dateKeyOf(new Date()),                 // 타임라인이 보여 주는 날
   auto: { on: false, pending: false, stopping: false, failAt: 0, startedAt: 0, type: "work", timer: null, gestureBound: false },
   sel: { on: false, ids: new Set() },          // 타임라인 선택 모드
-  seg: { index: 0, startAt: 0, timer: null, type: "work", rotating: null },  // 30분 세그먼트
+  seg: { index: 0, startAt: 0, timer: null, type: "work", rotating: null, speechTotal: 0 },  // 30분 세그먼트
   segSession: null,                            // 로컬 적립 중인 녹음 세션 메타
   mic: { warn: false, denied: false, nextTry: 0, armed: false, resumeAt: 0, guideShown: false, trying: false },   // 마이크 연결 유지 감시
   queue: { count: 0, fails: 0, lastTry: 0, busy: false },   // 드라이브 업로드 재전송 큐
@@ -405,15 +405,29 @@ async function resumeAfterBackground() {
 
 async function resumeRecordingAfterBackground() {
   const R = S.recorder;
+  /* v1.8.9: 회전은 **마이크가 살아 있을 때만** 한다.
+     백그라운드에서 트랙이 ended 되었는데 먼저 회전하면, 끝난 스트림 위에 새 recorder 를
+     만들려다 실패하고 그대로 return 해 v1.7.0 자동 마이크 복구·rescue 가 건너뛰어진다
+     (클로드 검토 P1-2). 그래서 순서를 바꿨다: 마이크 확인 → (살아 있으면) 회전 → 이어 담기. */
+  const rotateIfDue = async () => {
+    try {
+      if (R.state === "recording" && segmentDue(S.seg.startAt, Date.now(), segLimitSec())) await segRotate();
+    } catch (e) { console.warn("resume rotate", e); }
+  };
   if (micStatus().live) {
     try { await R.ctx?.resume?.(); } catch {}
-    R.ctxRunning = R.ctx?.state === "running";
+    // v1.8.9: state 만 보고 '살아 있다'로 넘기지 않는다 — 실제 레벨로 확인한다
+    R.verifyTap?.();
+    await rotateIfDue();
+    renderAutoBar();
     return;
   }
   const r = await resumeMicAfterBackground();
   if (r.ok && micStatus().live) {
     try { await R.ctx?.resume?.(); } catch {}
-    R.ctxRunning = R.ctx?.state === "running";
+    R.verifyTap?.();
+    await rotateIfDue();
+    renderAutoBar();
     return;
   }
   await rescueRecording("resume");   // 끊긴 뒤에는 담긴 데까지 저장(빈 파일·깨진 파일 방지)
@@ -610,6 +624,61 @@ function paintPill() {
   if (!on && S.pendingReload) maybeApplyPendingUpdate();
 }
 
+/* ── 실시간 레벨 그래프 (v1.8.9) ─────────────────────────────
+   상단 '녹음 중' 바(.lp-wave)와 예약 배너(#ab-wave)에 목소리 크기를 따라 움직이는 막대를 그린다.
+   예약·엎기·이어서 녹음처럼 사용자 제스처 없이 시작한 녹음에서도 보여야 하므로
+   '어떤 경로로 시작했나'가 아니라 '지금 녹음 중인가'로 그린다.
+   · 화면이 보일 때만 15Hz 로 그린다(배터리·CPU 배려).
+   · 탭이 죽어 있으면(정확히 0) 막대를 붉게 두고 올리지 않는다 — '무음'과 '측정 불가'를 구분.
+   · 녹음 중이 아니면 잔잔한 점선 모양으로 돌아간다. */
+const WAVE_TICK_MS = 66;
+const WAVE_N = { pill: 9, ab: 11 };
+const waveHist = { pill: [], ab: [] };
+
+function paintWaveBars(el, n) {
+  if (!el) return [];
+  if (el.childElementCount !== n) el.innerHTML = Array.from({ length: n }, () => "<i></i>").join("");
+  return Array.from(el.children);
+}
+
+function drawWave(key, el, n, level, { dead = false, rec = false } = {}) {
+  if (!el) return;
+  const bars = paintWaveBars(el, n);
+  if (!bars.length) return;
+  const h = waveHist[key];
+  h.push(rec && !dead ? Math.max(0, Math.min(1, level)) : 0);
+  while (h.length > n) h.shift();
+  el.dataset.s = dead && rec ? "dead" : rec ? "live" : "off";
+  const max = key === "ab" ? 18 : 15;
+  for (let i = 0; i < bars.length; i++) {
+    const v = h[h.length - bars.length + i] ?? 0;
+    bars[i].style.height = (dead && rec ? 3 : 3 + Math.round(Math.pow(v, 0.62) * max)) + "px";
+  }
+}
+
+function paintLiveWave() {
+  const R = S.recorder;
+  const rec = R.state === "recording";
+  const on = rec || R.state === "paused" || S.res.on || S.auto.on;
+  const pill = $(".lp-wave");
+  const ab = $("#ab-wave");
+  /* 녹음 중이 아니고 이미 'off' 로 그려 둔 상태면 아무 것도 하지 않는다(검토 P2). */
+  if (!on && (pill?.dataset.s === "off" || !pill) && (ab?.dataset.s === "off" || !ab)) return;
+  const dead = !!R.signalDead || R.tapState === "dead";
+  const lv = rec && R.meterLevel ? R.meterLevel() : 0;
+  if (pill) drawWave("pill", pill, WAVE_N.pill, lv, { dead, rec });
+  if (ab) drawWave("ab", ab, WAVE_N.ab, lv, { dead, rec });
+  if (!on) { waveHist.pill.length = 0; waveHist.ab.length = 0; }
+}
+
+function startWaveDriver() {
+  clearInterval(S.waveTimer);
+  S.waveTimer = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    paintLiveWave();
+  }, WAVE_TICK_MS);
+}
+
 /* ── 재생용 오디오 캐시 (같은 파일을 두 번 받지 않게) ── */
 const audioCache = new Map();   // fileId → Blob
 const audioCacheMax = 12;
@@ -670,6 +739,9 @@ function wireRecorder() {
     haptic([12, 60, 12]);
     console.warn("mic signal lost", ms, track);
   };
+  /* v1.8.9: 탭(analyser)을 다시 붙여도 정확히 0 이면 스트림 자체가 무음이다 —
+     마이크를 새로 열어 녹음을 이어 간다(예약 녹음이 1시간씩 무음으로 담기던 문제). */
+  S.recorder.onSignalDead = () => { recoverMicStream("tap-zero").catch(() => {}); };
 }
 
 /* ── 30분 세그먼트 ─────────────────────────────────────────
@@ -678,6 +750,7 @@ function wireRecorder() {
 function startSegTimer(type, startedAt = Date.now()) {
   clearInterval(S.seg.timer);
   S.seg.index = 0;
+  S.seg.speechTotal = 0;          // v1.8.9: 회전해도 '지금까지 말한 합계'는 따로 남긴다
   S.seg.startAt = startedAt;
   S.seg.type = type || "work";
   S.seg.timer = setInterval(() => { segTick().catch(() => {}); }, 1000);
@@ -694,41 +767,52 @@ function segLimitSec() {
   } catch {}
   return SEGMENT_SEC;
 }
-async function segTick() {
+async function segTick({ force = false } = {}) {
   if (S.recorder.state !== "recording") return;
   if (S.auto.stopping || S.seg.rotating) return;      // 종료·회전 중에는 새로 돌리지 않는다
-  if (!segmentDue(S.seg.startAt, Date.now(), segLimitSec())) return;
+  if (!force && !segmentDue(S.seg.startAt, Date.now(), segLimitSec())) return;
   await segRotate();
 }
+/* 30분 구간 교체 — 회전은 앱 안에서 **한 번에 하나**만 한다.
+   예전에는 1초 틱·화면 복귀·마이크 복구가 각자 segRotate 를 불러, 같은 순간에 두 번씩
+   회전하는 경합이 있었다(같은 분에 파일 두 개·0초짜리 파일 — 클로드·제미나이 검토 지적).
+   진행 중인 회전이 있으면 그 promise 를 그대로 돌려준다. */
 async function segRotate() {
-  if (S.seg.rotating) return;
+  if (S.seg.rotating) return S.seg.rotating;
   const startAt = S.seg.startAt;
   // rotate 는 스트림은 두고 MediaRecorder 만 바꾼다 — 그 사이 stop 이 들어오면
   //   stop 이 이 promise 를 기다렸다가 마무리한다(그래야 새 recorder 가 고아로 남지 않는다).
-  const p = S.recorder.rotate();
-  S.seg.rotating = p;
-  let out = null;
-  try { out = await p; } finally { if (S.seg.rotating === p) S.seg.rotating = null; }
-  if (!out || !out.blob?.size) return;
-  const index = S.seg.index;
-  const endAt = Date.now();
-  S.seg.index = index + 1;
-  S.seg.startAt = endAt;
-  const label = segmentRangeLabel(startAt, endAt);
-  const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad });
-  const title = `${label} 녹음${verdict.silent ? " · 무음" : ""}`;
-  try {
-    await saveRecordingFast({
-      blob: out.blob, duration: out.duration, mime: out.mime, title,
-      type: S.seg.type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, recTag: out.tag || null,
-      started_at: new Date(startAt).toISOString(),
-      segment: { index, start: new Date(startAt).toISOString(), end: new Date(endAt).toISOString(), label },
-    });
-    toast(`${label} 구간을 저장했습니다`);
-  } catch (e) {
-    toast("구간을 기기에 보관했습니다 · 연결되면 올라갑니다", 3200);
-  }
-  if (verdict.silent) toast("이 구간은 소리가 거의 없었습니다 (마이크 확인)", 3200);
+  const task = (async () => {
+    const p = S.recorder.rotate();
+    let out = null;
+    try { out = await p; } catch (e) { console.warn("rotate failed", e); }
+    if (!out || !out.blob?.size) return null;
+    const index = S.seg.index;
+    const endAt = Date.now();
+    S.seg.index = index + 1;
+    S.seg.startAt = endAt;
+    S.seg.speechTotal = (S.seg.speechTotal || 0) + (out.speechSec || 0);
+    const label = segmentRangeLabel(startAt, endAt);
+    const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad });
+    const title = `${label} 녹음${verdict.silent ? " · 무음" : ""}`;
+    try {
+      /* v1.8.9: 저장은 IndexedDB 큐까지 보장하고 업로드는 백그라운드로 — 화면 복귀 경로에서
+         업로드 시간만큼 복귀가 멈추지 않게. (큐에 들어가면 연결되면 다시 올라간다) */
+      await saveRecordingFast({
+        blob: out.blob, duration: out.duration, mime: out.mime, title,
+        type: S.seg.type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, recTag: out.tag || null,
+        started_at: new Date(startAt).toISOString(),
+        segment: { index, start: new Date(startAt).toISOString(), end: new Date(endAt).toISOString(), label },
+      });
+      toast(`${label} 구간을 저장했습니다`);
+    } catch (e) {
+      toast("구간을 기기에 보관했습니다 · 연결되면 올라갑니다", 3200);
+    }
+    if (verdict.silent) toast("이 구간은 소리가 거의 없었습니다 (마이크 확인)", 3200);
+    return out;
+  })();
+  S.seg.rotating = task;
+  try { return await task; } finally { if (S.seg.rotating === task) S.seg.rotating = null; }
 }
 
 /* 녹음 결과에 무음 판정을 붙여 저장 */
@@ -1230,10 +1314,20 @@ function bindGlobal() {
   /* v1.6.1: 예약·엎기로 제스처 없이 시작한 녹음은 iOS 가 AudioContext 를 잠가
      "말한 구간"이 잡히지 않는다. 앱 안의 첫 탭(제스처)에서 바로 깨우고,
      화면 복귀·앞으로 오기에서도 깨운다(비용이 거의 없고 녹음에는 영향 없음). */
+  /* v1.6.1: 예약·엎기로 제스처 없이 시작한 녹음은 iOS 가 AudioContext 를 잠가
+     "말한 구간"이 잡히지 않는다. 앱 안의 첫 탭(제스처)에서 바로 깨우고,
+     화면 복귀·앞으로 오기에서도 깨운다(비용이 거의 없고 녹음에는 영향 없음).
+     v1.8.9: 예전에는 여기서 tryResumeAudio 만 불렀는데, 'running 인데 0' 상태에서는
+     아무 것도 하지 않아 화면 문구 '화면을 탭하세요'가 거짓말이 됐다. 이제는 제스처에서
+     탭을 바로 다시 붙이고(wakeFromGesture), 스트림까지 무음이면 마이크를 다시 연다. */
   const wakeRecorderAudio = () => {
     const R = S.recorder;
     if (!R || (R.state !== "recording" && R.state !== "paused")) return;
-    try { R.tryResumeAudio?.(); } catch {}
+    try {
+      if (R.tapState !== "live") R.wakeFromGesture?.();
+      else R.tryResumeAudio?.();
+    } catch {}
+    if (R.signalDead) recoverMicStream("gesture", { gesture: true }).catch(() => {});
     renderAutoBar();
   };
   document.addEventListener("pointerdown", wakeRecorderAudio, { passive: true });
@@ -1288,6 +1382,7 @@ function bindGlobal() {
   addRecListener(updateSleepOverlay);
   addRecListener(paintPill);
   setInterval(paintPill, 1000);      // 상단 바의 녹음 시간
+  startWaveDriver();                 // 상단 바·예약 배너의 실시간 레벨 그래프(v1.8.9)
 
   /* ── 앱을 떠났다 돌아오기 (v1.5) ───────────────────────────
      떠날 때: 녹음 중이면 지금까지를 저장한다(iOS 는 백그라운드에서 캡처를 멈춘다).
@@ -3224,7 +3319,10 @@ function openRecorder({ autoStart = false } = {}) {
     else if (recording() && (R.wake === "denied" || R.wake === "released")) bits.push(`<span class="rec-badge">화면 꺼짐 방지 안 됨 · 화면이 꺼지면 끊깁니다</span>`);
     else if (recording()) bits.push(`<span class="rec-badge">화면 꺼짐 방지 대기</span>`);
     else if (!wakeOK) bits.push(`<span class="rec-badge">화면 꺼짐 방지 미지원</span>`);
-    if (R.vad || (vad && vadOK && !recording() && R.state === "idle")) {
+    if (recording() && R.wantVad && (R.tapState === "dead" || R.signalDead)) {
+      // v1.8.9: 탭이 죽었으면 0초 대신 정직하게 적는다
+      bits.push(`<span class="rec-badge">${R.signalDead ? "말한 구간 — · 마이크 신호 없음" : "말한 구간 확인 중 · 화면을 탭하세요"}</span>`);
+    } else if (R.vad || (vad && vadOK && !recording() && R.state === "idle")) {
       const t = recording() || R.state === "done" ? ` · 말한 구간 ${fmtClock(R.speechSec || 0)}` : "";
       bits.push(`<span class="rec-badge${recording() && R.speaking ? " on" : ""}">VAD${t}</span>`);
     } else if (recording() && R.wantVad) {
@@ -3599,18 +3697,32 @@ function renderAutoBar() {
     bar.innerHTML = mode === "rec"
       ? `<span class="ab-dot"></span>
     <div class="ab-main"><b>예약 녹음 중</b><span id="ab-info"></span></div>
+    <span class="ab-wave" id="ab-wave" aria-hidden="true"></span>
     <button class="ab-stop" id="ab-stop" type="button">종료</button>`
       : `<span class="ab-dot muted"></span>
     <div class="ab-main"><b>이번 예약 녹음은 꺼 두었습니다</b><span id="ab-info"></span></div>
     <button class="ab-again" id="ab-again" type="button">다시 켜기</button>`;
+    paintWaveBars($("#ab-wave", bar), 11);
   }
   const info = $("#ab-info", bar);
   if (!info) return;
   if (mode === "rec") {
     const el = (Date.now() - S.auto.startedAt) / 1000;
+    /* v1.8.9: 말한 구간은 '측정이 살아 있을 때만' 숫자로 적는다.
+       탭(analyser)이 죽어 있으면 00:00 이 아니라 '확인 중 · 화면을 탭하세요'.
+       배너 오른쪽에는 목소리를 따라 움직이는 실시간 그래프가 함께 선다. */
+    const label = speechLabel({
+      ready: S.recorder.speechReady,
+      tapState: S.recorder.tapState,
+      signalDead: S.recorder.signalDead,
+      speechSec: S.recorder.speechSec || 0,
+      speechFromSec: S.recorder.speechFromSec || 0,
+      elapsedSec: el,
+    });
     const speech = S.recorder.speechSec || 0;
-    const ready = S.recorder.speechReady;
-    info.textContent = `${day?.start || ""}~${day?.end || ""} · ${fmtClock(el)} · 말한 구간 ${ready ? fmtClock(speech) : "확인 중"}${ready && (S.recorder.speechFromSec || 0) > 0 ? ` (측정 ${fmtClock(S.recorder.speechFromSec)}부터)` : ""}`;
+    const total = (S.seg.speechTotal || 0) + speech;
+    const extra = S.recorder.speechReady && S.seg.index > 0 ? ` · 합계 ${fmtClock(total)}` : "";
+    info.textContent = `${day?.start || ""}~${day?.end || ""} · ${fmtClock(el)} · ${label}${extra}`;
   } else {
     const end = new Date(slot.until);
     info.textContent = `${hhmm(slot.startMin)}~${hhmm(slot.endMin)} 예약 · ${hhmm(end.getHours() * 60 + end.getMinutes())}까지 자동 시작 안 함`;
@@ -3666,6 +3778,55 @@ async function startAutoRecording(day) {
   renderAutoBar();
   toast(`예약 녹음을 시작했습니다${day?.start ? ` (${day.start}~${day.end})` : ""}`);
   return true;
+}
+
+/* ── 마이크 스트림이 무음이 됐을 때 다시 연결 (v1.8.9) ─────────────
+   탭을 다시 붙여도 정확히 0 이면 iOS 쪽 캡처가 실제로 죽은 것이다.
+   순서(검토 반영): 새 스트림 열기 → 녹음을 새 스트림으로 옮기고 지금 파일 마감 → 그 뒤에 옛 트랙 정리.
+   옛 트랙을 먼저 stop 하면 MediaRecorder 가 스스로 멈춰 마지막 청크를 잃는다.
+   실패할수록 간격을 늘리고(2→5->15분), 제스처에서는 바로 시도한다. */
+let _micRecoverBusy = false;
+let _micRecoverAt = 0;
+let _micRecoverGap = 2 * 60 * 1000;
+const MIC_RECOVER_MAX_GAP = 15 * 60 * 1000;
+function stopTracks(stream) { try { stream?.getTracks?.().forEach((x) => x.stop()); } catch {} }
+async function recoverMicStream(reason = "", { gesture = false } = {}) {
+  if (S.mode !== "live" || _micRecoverBusy) return false;
+  if (S.recorder.state !== "recording" || S.auto.stopping) return false;
+  if (!gesture && document.visibilityState !== "visible") return false;
+  if (!gesture && Date.now() - _micRecoverAt < _micRecoverGap) return false;
+  _micRecoverAt = Date.now();
+  _micRecoverBusy = true;
+  try {
+    if (S.seg.rotating) { try { await S.seg.rotating; } catch {} }
+    const r = await reopenMic();
+    if (!r?.ok || !r.stream) {
+      _micRecoverGap = Math.min(MIC_RECOVER_MAX_GAP, _micRecoverGap * 2);
+      toast("마이크를 다시 열지 못했습니다 · 화면을 한 번 탭해 주세요", 3800);
+      return false;
+    }
+    if (S.recorder.state !== "recording" || S.auto.stopping) {   // [종료] 와의 경합
+      stopTracks(r.stream);
+      return false;
+    }
+    S.recorder.adoptStream(r.stream);                             // 새 스트림으로 교체
+    await segRotate();                                            // 옛 파일 마감 + 새 스트림으로 새 파일
+    const prev = r.old || null;
+    if (prev && prev !== r.stream) stopTracks(prev);               // 이제야 옛 트랙 정리
+    try { S.recorder.verifyTap(); } catch {}
+    _micRecoverGap = 2 * 60 * 1000;                                // 성공하면 간격 초기화
+    toast("마이크를 다시 연결했습니다 · 녹음을 이어 갑니다", 3200);
+    renderAutoBar();
+    if (S.res.on) renderResBar();
+    console.info("mic stream recovered", reason);
+    return true;
+  } catch (e) {
+    _micRecoverGap = Math.min(MIC_RECOVER_MAX_GAP, _micRecoverGap * 2);
+    console.warn("mic recover failed", e);
+    return false;
+  } finally {
+    _micRecoverBusy = false;
+  }
 }
 
 async function stopAutoRecording({ reason = "end" } = {}) {

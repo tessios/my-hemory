@@ -27,13 +27,19 @@ class FakeStream {
   getTracks() { return [this.track]; }
 }
 class FakeAnalyser {
-  constructor() { this.fftSize = 512; this.frequencyBinCount = 256; this.smoothingTimeConstant = 0.2; }
-  getByteTimeDomainData(buf) { for (let i = 0; i < buf.length; i++) buf[i] = sampleValue; }
+  /* v1.8.9: 실제 브라우저와 같게 — 컨텍스트가 running 이 아니면 analyser 는 정확히 0(128)을 준다.
+     (예전 가짜는 suspend 상태에서도 소리를 돌려줘, '살아남' 판정이 실제와 달랐다) */
+  constructor(ctx) { this.ctx = ctx; this.fftSize = 512; this.frequencyBinCount = 256; this.smoothingTimeConstant = 0.2; }
+  getByteTimeDomainData(buf) {
+    const v = this.ctx?.state === "running" ? sampleValue : 128;
+    for (let i = 0; i < buf.length; i++) buf[i] = v;
+  }
+  connect() {} disconnect() {}
 }
 class FakeAudioContext {
   constructor() { this.state = ctxMode; this.currentTime = 0; this.destination = { connect() {} }; }
   createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
-  createAnalyser() { return new FakeAnalyser(); }
+  createAnalyser() { return new FakeAnalyser(this); }
   createGain() { return { gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} }; }
   createBuffer() { return {}; }
   createBufferSource() { return { buffer: null, connect() {}, start() {} }; }
@@ -121,6 +127,11 @@ test("③ 이미 살아 있는 컨텍스트(제스처로 시작)는 처음부터
   const R = new Recorder();
   await R.start({ vad: true, keepMic: false });
   assert.equal(R.vad, true);
+  /* v1.8.9: 새 탭은 첫 렌더 퀀텀 전까지 0 이므로 바로 '측정 중'이라 하지 않는다.
+     한 틱(200ms) 뒤 실제 샘플로 확인한 뒤에 speechReady 가 켜진다. */
+  assert.equal(R.tapState, "checking");
+  await tick(260);
+  assert.equal(R.tapState, "live");
   assert.equal(R.speechReady, true);
   assert.equal(R.speechFromSec, 0);
   await tick(120);
@@ -136,6 +147,9 @@ test("④ app.js: 제스처·복귀에서 잠긴 오디오를 깨우고, 예약 
   assert.match(appSrc, /R\.tryResumeAudio\?\.\(\)/);
   const vis = appSrc.slice(appSrc.indexOf('document.addEventListener("visibilitychange"'));
   assert.match(vis.slice(0, 1600), /wakeRecorderAudio\(\)/);
-  assert.match(appSrc, /말한 구간 \$\{ready \? fmtClock\(speech\) : "확인 중"\}/);
+  /* v1.8.9: 문구는 speechLabel(lifecycle.js) 로 옮겼다 — 예약 바가 같은 판정을 쓴다.
+     (측정이 안 되면 숫자 대신 '확인 중', 탭이 죽었으면 '화면을 탭하세요') */
+  assert.match(appSrc, /speechLabel\(\{/);
   assert.match(appSrc, /말한 구간 확인 중/);
+  assert.match(appSrc, /tapState/);
 });

@@ -10,9 +10,17 @@
    (WebKit bug 215884 — "capture is not ongoing 이면 prompt 가 다시 뜬다")
    그래서 앱이 화면에 떠 있는 동안은 스트림을 닫지 않고 그대로 들고 있다가,
    녹음마다 **MediaRecorder 만 새로 만든다**. */
-import { micResumePlan, afterUnmuteWait, meterVerdict } from "./lifecycle.js";
+import { micResumePlan, afterUnmuteWait, meterVerdict, TAP_DEAD_MS, TAP_CHECK_MS, TAP_RETRY_BASE_MS } from "./lifecycle.js";
 
 const MIC_CONSTRAINTS = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+
+/* v1.8.9 — 오디오 탭(analyser) 감시
+   · TAP_DEAD_MS: 정확히 0(float) 이 이만큼 이어지면 '그래프가 안 돈다'로 본다.
+     바이트 값은 조용한 방에서도 0 이 되므로 판정은 float 로만 한다(검토 반영).
+   · TAP_CHECK_MS: 다시 붙인 뒤 판정까지 기다리는 시간 — 새 analyser 는 첫 렌더 퀀텀 전까지 0.
+   · TAP_RETRY_MS / TAP_MAX_RETRY_MS: 재시도 5→10→20→40→60→120초(배터리·노드 누수 방지). */
+const TAP_RETRY_MS = TAP_RETRY_BASE_MS;
+const TAP_MAX_RETRY_MS = 120000;
 
 const mic = { stream: null, state: "idle", boundTrack: null, listeners: new Set(), backgrounded: false, reopening: null, opening: null, epoch: 0 };
 
@@ -29,6 +37,8 @@ function markMicAllowed() {
 export function onMicChange(fn) { mic.listeners.add(fn); return () => mic.listeners.delete(fn); }
 
 export function micTrack() { return mic.stream?.getAudioTracks?.()[0] || null; }
+/** 지금 대여 중인 원본 스트림(없으면 null) — 녹음기를 새 스트림으로 옮길 때 쓴다. */
+export function micStream() { return mic.stream; }
 export function micHeld() { return !!mic.stream; }
 export function micStatus() {
   const t = micTrack();
@@ -201,6 +211,19 @@ export function releaseMic() {
   micNotify();
 }
 
+/* v1.8.9 복구 전용 — '살아 있는 것처럼 보이지만 소리가 없는' 트랙을 버리고 새로 받는다.
+   (iOS 는 트랙이 live 인데도 캡처가 실제로 안 되는 상태가 있다 — 11/30 67분 무음 사례)
+   openMicShared 로 한 번에 하나만 열고, 새 스트림을 받은 뒤에야 옛 트랙을 정리한다. */
+export async function reopenMic() {
+  if (mic.opening) return mic.opening;
+  const old = mic.stream;
+  mic.state = "lost";
+  const r = await openMicShared({ stopOld: false });
+  /* 옛 트랙은 여기서 stop 하지 않는다 — MediaRecorder 가 스스로 멈춰 마지막 청크를 잃는다.
+     호출한 앱이 회전(파일 마감)을 끝낸 뒤에 정리한다. */
+  return { ...r, old: old && old !== mic.stream ? old : null };
+}
+
 /* ── 대기 중 마이크 레벨 (v1.7) ───────────────────────────────
    대여(lease) 중인 스트림에 analyser 를 하나 붙여, 엎기 대기 상태에서도
    마이크가 실제로 소리를 받고 있는지 눈으로 확인할 수 있게 한다.
@@ -360,8 +383,29 @@ export class Recorder {
     this._recTag = 0;          // 녹음기 회전 번호(part id 충돌 방지)
     this.onSignalAlert = null; // ({ ms, track }) => void — 마이크 신호 끊김 알림
 
-    /* 상태 알림: { wake, vad, speaking, speechSec, state } */
+    /* 상태 알림: { wake, vad, speaking, speechSec, state, tapState, signalDead } */
     this.onStatus = null;
+
+    /* v1.8.9: 오디오 탭(analyser) 상태 — 살아 있는지, 죽었는지
+       tapState: off(탭 없음) | checking(다시 붙이고 판정 대기) | live(소리 받음) |
+                 dead(정확히 0 = 그래프가 안 돎) | interrupted(전화·Siri 등으로 트랙 muted)
+       signalDead: 탭을 다시 붙여도 0 이면 '마이크 스트림 자체가 무음'으로 본다 */
+    this.tapState = "off";
+    this.signalDead = false;
+    this._tapZeroMs = 0;
+    this._tapZeroMsInit = 0;
+    this._tapRetryAt = 0;
+    this._tapBackoff = 0;
+    this._tapFails = 0;
+    this._reviveCheckAt = 0;
+    this._deadNotifyAt = 0;
+    this._lastCt = -1;
+    this._clockStallMs = 0;
+    this._fbuf = null;
+    this._bbuf = null;
+    this._measuredOnce = false;
+    this._sink = null;
+    this.onSignalDead = null;      // () => void — 스트림 자체가 무음일 때(마이크 다시 열기)
   }
 
   static get supported() {
@@ -384,6 +428,8 @@ export class Recorder {
         speaking: this.speaking,
         speechSec: this.speechSec,
         state: this.state,
+        tapState: this.tapState,
+        signalDead: this.signalDead,
       });
     } catch {}
   }
@@ -424,15 +470,201 @@ export class Recorder {
     this._notify();
   }
 
-  /* ── VAD (발화 구간 게이트) ─────────────────────────────── */
-  _rms() {
+  /* ── 소리 측정 (v1.8.9) ──────────────────────────────────
+     getByteTimeDomainData 는 8비트라 한 칸이 1/128(≈0.0078)이다. 조용한 사무실·노이즈 서프레션을
+     거친 소리는 그보다 작아 **모두 128(0)로 반올림**된다 — 바이트 rms 0 을 '탭이 죽었다'로 쓰면
+     조용한 방에서 오탐한다(클로드·제미나이 검토 지적).
+     float(getFloatTimeDomainData)는 바닥 잡음이 0.00001~0.0001 로 남고, 그래프가 실제로
+     안 돌 때만 **정확히 0** 이 된다. 그래서 판정은 float 로 하고, 없으면 바이트로 물러난다. */
+  _measure() {
     const a = this.analyser;
-    if (!a) return 0;
-    const buf = new Uint8Array(a.fftSize);
-    a.getByteTimeDomainData(buf);
-    let sum = 0;
-    for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
-    return Math.sqrt(sum / buf.length);
+    if (!a) return { rms: null, zero: true, peak: 0, float: false };
+    try {
+      if (typeof a.getFloatTimeDomainData === "function") {
+        const n = a.fftSize;
+        let buf = this._fbuf;
+        if (!buf || buf.length !== n) buf = this._fbuf = new Float32Array(n);
+        a.getFloatTimeDomainData(buf);
+        let sum = 0, peak = 0, zero = true;
+        for (let i = 0; i < n; i++) {
+          const v = buf[i];
+          if (v !== 0) zero = false;
+          const av = v < 0 ? -v : v;
+          if (av > peak) peak = av;
+          sum += v * v;
+        }
+        return { rms: Math.sqrt(sum / n), zero, peak, float: true };
+      }
+    } catch {}
+    const a2 = this.analyser;
+    if (!a2) return { rms: null, zero: true, peak: 0, float: false };
+    const n = a2.fftSize;
+    let buf = this._bbuf;
+    if (!buf || buf.length !== n) buf = this._bbuf = new Uint8Array(n);
+    a2.getByteTimeDomainData(buf);
+    let sum = 0, peak = 0, zero = true;
+    for (let i = 0; i < n; i++) {
+      const v = (buf[i] - 128) / 128;
+      if (buf[i] !== 128) zero = false;
+      const av = v < 0 ? -v : v;
+      if (av > peak) peak = av;
+      sum += v * v;
+    }
+    return { rms: Math.sqrt(sum / n), zero, peak, float: false };
+  }
+
+  _rms() { const m = this._measure(); return m.rms || 0; }
+
+  /* ── 오디오 탭(analyser) 만들기 (v1.8.9) ─────────────────────
+     iOS 는 시스템 오디오가 끊긴 뒤(전화·Siri·잠금·다른 앱)나 제스처 없는 시작에서
+     AudioContext.state 는 'running' 인데 analyser 가 **정확히 0** 만 돌려주는 상태로 남는다.
+     그러면 말한 구간이 00:00 에 고정된다. 탭을 한 곳에서 만들고, 살아 있는지 확인하고,
+     죽었으면 다시 붙인다.
+     sink: WebKit 은 destination 까지 이어지지 않은 노드를 렌더하지 않는다. 다만 destination 에
+     이으면 iOS 출력(play-and-record)을 여므로, 검토 의견대로 **MediaStreamDestination**
+     (하드웨어 출력 없이 그래프만 당기는 출력)을 먼저 쓰고 없을 때만 gain(0)로 물러난다. */
+  _buildTap() {
+    try { this.src?.disconnect(); } catch {}
+    try { this.analyser?.disconnect(); } catch {}
+    try { this._sink?.disconnect?.(); } catch {}
+    this.analyser = null;
+    this._sink = null;
+    this.src = null;
+    if (!this.ctx || !this.stream) { this.tapState = "off"; return false; }
+    try {
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      const an = this.ctx.createAnalyser();
+      an.fftSize = 512;
+      an.smoothingTimeConstant = 0.2;
+      src.connect(an);
+      try {
+        if (typeof this.ctx.createMediaStreamDestination === "function") {
+          const msDest = this.ctx.createMediaStreamDestination();
+          an.connect(msDest);
+          this._sink = msDest;
+        } else {
+          const g = this.ctx.createGain();
+          g.gain.value = 0;
+          an.connect(g);
+          g.connect(this.ctx.destination);
+          this._sink = g;
+        }
+      } catch {
+        try {
+          const g = this.ctx.createGain();
+          g.gain.value = 0;
+          an.connect(g);
+          g.connect(this.ctx.destination);
+          this._sink = g;
+        } catch {}
+      }
+      this.src = src;
+      this.analyser = an;
+      this.tapState = "checking";        // 첫 렌더 퀀텀 전에는 0 이므로 바로 live 로 두지 않는다
+      this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
+      this._tapZeroMs = 0;
+      this._checkTapSoon();              // 정상이면 120ms 안에 live 로 확정
+      return true;
+    } catch {
+      this.tapState = "off";
+      return false;
+    }
+  }
+
+  /* 새 탭을 붙인 직후, 한두 렌더 퀀텀(약 120ms) 뒤에 한 번 재 본다.
+     새 analyser 는 첫 프레임까지 0 이므로 즉시 재면 100% '죽음'이 된다(검토 지적) —
+     그래서 짧게 기다렸다가 확인하고, 그래도 0 이면 _levelTick 의 TAP_CHECK_MS 판정으로 넘긴다. */
+  _checkTapSoon() {
+    clearTimeout(this._tapSoon);
+    this._tapSoon = setTimeout(() => {
+      if (this.state !== "recording" || this.tapState !== "checking") return;
+      const m = this._measure();
+      if (m.rms != null && !m.zero) this._markTapLive();
+    }, 120);
+  }
+
+  /* 탭이 소리를 받고 있는 것으로 확정한다(측정 시작 포함) */
+  _markTapLive() {
+    this._tapZeroMs = 0;
+    this._tapFails = 0;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    if (this.signalDead) { this.signalDead = false; this._deadNotifyAt = 0; }
+    const was = this.tapState;
+    this.tapState = "live";
+    this.ctxRunning = true;
+    if (this.wantVad && !this.vad) this._onCtxRunning({ keep: true });
+    else if (was !== "live") this._notify();
+  }
+
+  /* 탭을 다시 붙인다 — 판정은 지금 하지 않는다(새 analyser 는 렌더 퀀텀 전까지 0 이라
+     즉시 재면 100% 실패한다 — 클로드·제미나이 공통 지적). _levelTick 이 TAP_CHECK_MS 뒤에 판정. */
+  _reopenTap(reason = "") {
+    const now = Date.now();
+    if (now - this._tapRetryAt < (this._tapBackoff || TAP_RETRY_MS)) return false;
+    this._tapRetryAt = now;
+    try { this.ctx?.resume?.().catch(() => {}); } catch {}
+    this._kickCtx();
+    this._buildTap();
+    return true;
+  }
+
+  /* 두 번 실패하면 '스트림 자체가 무음'으로 올린다(5분마다 다시 알린다 — 한 번 알리고 멈추면
+     첫 시도가 쿨다운에 막혔을 때 영영 재시도하지 않는다 — 제미나이 지적). */
+  _maybeSignalDead() {
+    if ((this._tapFails || 0) < 2) return;
+    const now = Date.now();
+    if (!this.signalDead || now - (this._deadNotifyAt || 0) > 5 * 60 * 1000) {
+      this.signalDead = true;
+      this._deadNotifyAt = now;
+      try { this.onSignalDead?.({ reason: "tap-zero" }); } catch {}
+    }
+  }
+
+  /** 복귀 직후 등에 탭이 진짜 살아 있는지 확인한다(state==='running' 만 믿지 않는다).
+      살아 있으면 true, 아니면 다시 붙이기를 걸어 두고 false. */
+  verifyTap() {
+    if (this.state !== "recording" && this.state !== "paused") return false;
+    if (!this.analyser) this._reopenTap("verify");
+    const m = this._measure();
+    if (m.rms != null && !m.zero) { this._markTapLive(); return true; }
+    this.tapState = "checking";
+    this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
+    this._notify();
+    return false;
+  }
+
+  /** 제스처(탭)에서 부른다 — iOS 에서 오디오를 살릴 수 있는 거의 유일한 순간이다.
+      쿨다운을 무시하고 바로 다시 붙인다('화면을 탭하세요'가 실제로 동작하게). */
+  wakeFromGesture() {
+    if (this.state !== "recording" && this.state !== "paused") return false;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    try { this.ctx?.resume?.(); } catch {}
+    this._reopenTap("gesture");
+    this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
+    return true;
+  }
+
+  /** 그래프용 레벨(0..1) — dB 매핑(−60dB→0, −15dB→1). sqrt 스케일은 말소리가 늘 꼭대기에 붙었다. */
+  meterLevel() {
+    const rms = this._rms();
+    if (!rms) return 0;
+    const db = 20 * Math.log10(rms);
+    return Math.max(0, Math.min(1, (db + 60) / 45));
+  }
+
+  /* 마이크가 새로 열렸을 때 녹음을 새 스트림으로 옮긴다.
+     지금 파일은 상위(앱)가 rotate() 로 마감·저장하고, 새 파일은 새 스트림으로 시작한다.
+     옛 스트림 정리는 앱이 회전이 끝난 뒤에 한다(먼저 stop 하면 MediaRecorder 가 스스로
+     멈춰 마지막 청크를 잃는다 — 검토 지적). */
+  adoptStream(stream) {
+    if (!stream) return false;
+    this._unbindTrackWatch();
+    this.stream = stream;
+    this.recStream = recorderStream(stream);
+    this._bindTrackWatch();
+    return true;
   }
 
   _setGate(open) {
@@ -461,10 +693,10 @@ export class Recorder {
     const dt = Math.min(0.2, Math.max(0, (now - this._lastTick) / 1000));
     this._lastTick = now;
     if (this.state !== "recording") return; // 사용자가 일시정지·정지한 동안은 세지 않음
-    if (!this.ctxRunning) {                 // 컨텍스트가 죽어 있으면 살아날 때까지 세지 않는다
-      if (this.ctx?.state === "running" || this.tryResumeAudio()) this._onCtxRunning();
-      return;
-    }
+    if (!this.ctxRunning) return;           // 탭 감시·복구는 _levelTick 이 맡는다(재시도 폭주 방지)
+
+    /* v1.8.9: 탭이 죽었으면(정확히 0) '말한 구간'을 세지 않는다 — 그 0 은 '말을 안 했다'가 아니다. */
+    if (this.tapState !== "live") return;
 
     const rms = this._rms();
     const thr = Math.max(this._noise * 1.8, 0.006);
@@ -483,7 +715,6 @@ export class Recorder {
         if (this._open && this._silentMs > 700) this._setGate(false); // 여운이 끝난 침묵은 담지 않는다
       }
     }
-
     if (this._open) this.speechSec += dt;
     if (before !== this.speaking) this._notify();
   }
@@ -540,10 +771,72 @@ export class Recorder {
     this._levelTimer = setInterval(() => this._levelTick(), 200);
   }
 
+  /* ── 탭 건강·신호 경고 (200ms) ────────────────────────────────
+     v1.8.9: 죽은 탭(정확히 0)을 여기서 판정·복구한다. 판정은 float 샘플로 하고,
+     새로 붙인 직후에는 TAP_CHECK_MS 를 기다렸다가 본다(새 analyser 는 렌더 퀀텀 전까지 0).
+     실패할수록 재시도 간격을 늘려(5→10→20→40→60→120초) 배터리·노드 누수를 막는다. */
   _levelTick() {
     if (this.state !== "recording") return;
-    if (!this.ctxRunning) return;               // 잠든 컨텍스트의 0 레벨로 무음 판정하지 않는다
-    const rms = this._peakRms();
+    const now = Date.now();
+
+    /* 렌더 시계: state 가 running 이어도 currentTime 이 멈추면 그래프가 안 도는 것이다. */
+    const ct = this.ctx?.currentTime ?? 0;
+    if (ct > (this._lastCt ?? -1) + 1e-9) { this._lastCt = ct; this._clockStallMs = 0; }
+    else this._clockStallMs = (this._clockStallMs || 0) + 200;
+
+    const m = this._measure();
+    const track = this._streamTrack();
+    const hardStop = !track || track.readyState === "ended";
+    const muted = !!track?.muted || (track ? track.enabled === false : false);
+    const zero = m.rms != null && (m.zero || this._clockStallMs >= 2000);
+
+    if (hardStop) {
+      this.tapState = "dead";
+      this.ctxRunning = false;
+      this.vad = false;
+      return;                 // 스트림이 끝났다 — 앱의 복구 경로가 맡는다
+    }
+    if (muted) {
+      this.tapState = "interrupted";   // 전화·Siri 등 — 0 을 '죽음'으로 보지 않는다
+      this.ctxRunning = false;
+      this.vad = false;
+      return;
+    }
+
+    if (this.tapState === "checking") {
+      if (now < (this._reviveCheckAt || 0)) return;      // 렌더 퀀텀을 기다린다
+      if (!zero) { this._markTapLive(); return; }
+      this._tapFails = (this._tapFails || 0) + 1;
+      this._tapBackoff = Math.min(TAP_MAX_RETRY_MS, (this._tapBackoff || TAP_RETRY_MS) * 2);
+      this.tapState = "dead";
+      this.ctxRunning = false;
+      this.vad = false;
+      this._maybeSignalDead();
+      this._notify();
+      return;
+    }
+
+    if (this.tapState === "dead") {
+      if (!zero) { this._markTapLive(); return; }
+      this._reopenTap("retry");          // backoff 가 지났을 때만 실제로 다시 붙는다
+      return;
+    }
+
+    if (!zero) {
+      if (this.tapState !== "live") this._markTapLive();
+      else { this._tapZeroMs = 0; }
+    } else if (this.tapState === "live") {
+      this._tapZeroMs += 200;
+      if (this._tapZeroMs >= TAP_DEAD_MS) {
+        this.tapState = "dead";
+        this.ctxRunning = false;
+        this.vad = false;
+        this._reopenTap("zero");
+        this._notify();
+      }
+    }
+
+    const rms = m.rms || 0;
     this.maxRms = Math.max(this.maxRms ?? 0, rms);
     if (rms <= 0.0022) this.noSignalMs += 200;
     else this.noSignalMs = 0;
@@ -553,6 +846,10 @@ export class Recorder {
       try { this._setGate(true); } catch {}
       try { this.onSignalAlert?.({ ms: this.noSignalMs, track: this._trackHealth() }); } catch {}
     }
+  }
+
+  _streamTrack() {
+    return this.stream?.getAudioTracks?.()[0] || null;
   }
 
   /* ── 녹음 ───────────────────────────────────────────────── */
@@ -577,12 +874,17 @@ export class Recorder {
     // 사용자 제스처 없이(엎어서) 시작하면 AudioContext 가 suspended 로 남을 수 있다.
     //   그때 레벨 측정은 0 이 되므로 '무음'이라고 단정하지 않는다(원음은 스트림에서 그대로 담긴다).
     this.ctxRunning = this.ctx.state === "running";
-    const src = this.ctx.createMediaStreamSource(this.stream);
-    this.src = src;
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 512;
-    this.analyser.smoothingTimeConstant = 0.2;
-    src.connect(this.analyser);
+    /* v1.8.9: 탭 상태·측정 시계를 이번 회차 기준으로 초기화하고 그래프를 새로 만든다. */
+    this._measuredOnce = false;
+    this.tapState = "off";
+    this.signalDead = false;
+    this._tapFails = 0;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    this._tapZeroMs = 0;
+    this._lastCt = -1;
+    this._clockStallMs = 0;
+    this._buildTap();
     // v1.6.1: 예약·엎기처럼 사용자 제스처 없이 시작하면 iOS 가 AudioContext 를
     //   suspend/'interrupted' 로 두어 레벨·VAD 가 0 이 된다(화면에 "말한 구간 00:00").
     //   wantVad 로 '원함'을 기억해 두고, 무음 버퍼 kick·2초 재시도·첫 제스처에서 깨워
@@ -665,10 +967,13 @@ export class Recorder {
   /** 지금 컨텍스트를 살려 본다. 제스처 핸들러에서 불러도 안전하다. */
   tryResumeAudio() {
     if (this.state === "idle" || this.state === "done" || !this.ctx) return this.ctxRunning;
-    if (this.ctx.state === "running") { this.ctxRunning = true; if (this.wantVad && !this.vad) this._onCtxRunning(); return true; }
-    const ok = this._kickCtx();
-    if (ok) { this.ctxRunning = true; if (this.wantVad && !this.vad) this._onCtxRunning(); }
-    return ok;
+    /* v1.8.9: state==='running' 만으로 '살아 있음'을 선언하지 않는다 — 실제 샘플이 0 이 아닐 때만.
+       (iOS 는 running 인데도 레벨이 0 인 상태가 있고, 그 판정이 '말한 구간 00:00' 을 만들었다) */
+    if (this.ctx.state !== "running") this._kickCtx();
+    const m = this._measure();
+    if (m.rms != null && !m.zero) { this._markTapLive(); return true; }
+    if (this.ctx.state === "running") this._reopenTap("resume");
+    return false;
   }
 
   /* WebKit 은 'interrupted' 가 풀리면 스스로 running 으로 돌아오는 경우가 많다 — 이벤트를 먼저 듣는다. */
@@ -676,8 +981,8 @@ export class Recorder {
     try {
       this.ctx.onstatechange = () => {
         if (this.ctx?.state === "running") {
-          this.ctxRunning = true;
-          if (this.wantVad && !this.vad) this._onCtxRunning();
+          // state 만 보고 세지 않는다 — 실제 레벨이 들어올 때(_vadTick) 측정을 시작한다
+          this._vadTick();
         }
       };
     } catch {}
@@ -687,21 +992,27 @@ export class Recorder {
     if (this._ctxWatch) return;
     this._ctxWatch = setInterval(() => {
       if (this.state !== "recording" && this.state !== "paused") { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
-      if (this.ctxRunning) { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
-      if (this.tryResumeAudio()) this._onCtxRunning();
+      if (this.ctxRunning && this.tapState === "live") { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
+      if (this.tryResumeAudio() || this._reopenTap("watch")) { clearInterval(this._ctxWatch); this._ctxWatch = null; }
     }, 2000);
   }
 
-  /* 컨텍스트가 살아났다: 측정을 이 시점부터 시작한다(suspend 동안 쌓인 레벨은 믿지 않는다). */
-  _onCtxRunning() {
+  /* 컨텍스트가 살아났다: 측정을 이 시점부터 시작한다(suspend 동안 쌓인 레벨은 믿지 않는다).
+     keep=true 면 이미 잰 말한 구간을 지우지 않고 이어 센다(탭이 죽었다 살아난 경우). */
+  _onCtxRunning({ keep = false } = {}) {
     if (this.vad) return;
     this.ctxRunning = true;
     this.vad = true;
-    this.speechFromSec = Math.max(0, Math.round(this.elapsedSec ? this.elapsedSec() : 0));
-    this.speechSec = 0;
+    /* v1.8.9(검토 반영): 탭이 깜빡일 때마다 speechFromSec 을 덮어쓰면 '(측정 …부터)'가 거짓말이 되고
+       말한 시간과 측정 구간 비율이 어그러진다. 측정을 처음 시작할 때만 잡는다. */
+    if (!keep || !this._measuredOnce) {
+      this.speechFromSec = Math.max(0, Math.round(this.elapsedSec ? this.elapsedSec() : 0));
+      this.speechSec = 0;
+      this._silentMs = 0;
+      this._noise = 0.006;
+    }
+    this._measuredOnce = true;
     this._lastTick = Date.now();
-    this._silentMs = 0;
-    this._noise = 0.006;
     this.maxRms = Math.max(this.maxRms || 0, 0);
     // suspend 중에 connect 해 둔 analyser 는 resume 하면 그대로 동작한다(다시 만들 필요 없음).
     this._vadLoop();
@@ -746,6 +1057,7 @@ export class Recorder {
   }
 
   _teardown() {
+    clearTimeout(this._tapSoon);
     clearInterval(this._vadTimer);
     this._vadTimer = null;
     clearInterval(this._ctxWatch);
@@ -762,11 +1074,16 @@ export class Recorder {
     //   닫으면 iOS 가 마이크 권한을 풀어, 다음 엎기에서 사용자 터치 없이 열 수 없다.
     if (!this.keepMic) releaseMic();
     try { this.src?.disconnect(); } catch {}
+    try { this.analyser?.disconnect(); } catch {}
+    try { this._sink?.disconnect(); } catch {}
     try { this.gate?.disconnect(); } catch {}
     try { this.dest?.disconnect?.(); } catch {}
     // 공유 컨텍스트는 닫지 않는다(다음 녹음에서 다시 쓰려고 깨워 둔 것)
     if (this._ownCtx) { try { this.ctx?.close(); } catch {} }
-    this.rec = null; this.stream = null; this.analyser = null; this.ctx = null; this.gate = null; this.dest = null; this.src = null; this.recStream = null;
+    this.tapState = "off"; this.signalDead = false; this._tapZeroMs = 0; this._tapFails = 0;
+    this._tapBackoff = 0; this._reviveCheckAt = 0; this._lastCt = -1; this._clockStallMs = 0;
+    this._measuredOnce = false;
+    this.rec = null; this.stream = null; this.analyser = null; this.ctx = null; this.gate = null; this.dest = null; this.src = null; this._sink = null; this.recStream = null;
   }
 
   /* MediaRecorder 하나와 그 녹음기의 청크 배열을 함께 만든다(v1.5.1).
@@ -829,6 +1146,13 @@ export class Recorder {
     this.rec.start(1000);
     this.startedAt = Date.now();
     this.state = "recording";
+    /* 새 회차 — 탭을 다시 잡고 측정 시계도 초기화한다(측정 시작 시점을 새로 잡기 위해). */
+    this._measuredOnce = false;
+    this._tapZeroMs = 0;
+    this._lastCt = -1;
+    this._clockStallMs = 0;
+    this._buildTap();          // 새 그래프 — 회전 직후 죽은 탭이 남지 않게
+    this._tapRetryAt = 0;
     if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
     this._notify();
     return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };
@@ -884,9 +1208,10 @@ export class Recorder {
     this._notify();
   }
 
-  /* VAD 배지·예약 바에서 "0초"로 단정하지 않기 위한 표시용 */
+  /* VAD 배지·예약 바에서 "0초"로 단정하지 않기 위한 표시용
+     tapState 가 dead 면 숫자가 아니라 '확인 중'을 보여 준다(v1.8.9). */
   get speechReady() {
-    return !!(this.wantVad && this.vad && this.ctxRunning);
+    return !!(this.wantVad && this.vad && this.ctxRunning && this.tapState === "live");
   }
 }
 

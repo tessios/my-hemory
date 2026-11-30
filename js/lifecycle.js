@@ -102,6 +102,49 @@ export function meterVerdict({ hasStream = false, ended = false, muted = false, 
   return "live";
 }
 
+/* ── v1.8.9: 오디오 탭(analyser)이 실제로 소리를 받고 있는가 ─────────────
+   iOS 는 시스템 오디오 중단(전화·Siri·잠금·다른 앱)이나 제스처 없는 시작 뒤에
+   AudioContext.state === 'running' 인데도 analyser 가 **정확히 0** 만 돌려주는 상태가 된다.
+   그때 화면은 '말한 구간 00:00' 을 하루 종일 보여 주고, 사용자는 마이크가 죽은 줄 안다.
+
+   판정은 **float 샘플**로 한다. getByteTimeDomainData(8비트)는 한 칸이 1/128(≈0.0078)이라
+   조용한 사무실·노이즈 서프레션을 거친 소리가 모두 0 으로 반올림된다 — 바이트 0 을 '죽음'으로
+   쓰면 조용한 방에서 오탐한다(클로드·제미나이 검토). float 는 바닥 잡음이 1e-5~1e-4 로 남는다. */
+export const TAP_DEAD_MS = 4000;        // 정확히 0(float) 이 이만큼 이어지면 = 그래프가 안 돎
+export const TAP_CHECK_MS = 1200;       // 다시 붙인 뒤 판정까지(새 analyser 의 첫 렌더 퀀텀)
+export const TAP_RETRY_BASE_MS = 5000;  // 첫 재시도 간격(이후 2배씩 최대 120초)
+
+/* 다음 탭 단계 — phase: live | checking | dead
+   (dead 에서 다시 붙이는 타이밍은 backoff 가 따로 맡는다) */
+export function tapNext({ phase = "live", zero = false, zeroMs = 0, sinceCheckMs = 1e9, deadMs = TAP_DEAD_MS, checkMs = TAP_CHECK_MS } = {}) {
+  if (phase === "checking") {
+    if (sinceCheckMs < checkMs) return "checking";
+    return zero ? "dead" : "live";
+  }
+  if (phase === "dead") return zero ? "dead" : "live";
+  if (!zero) return "live";
+  return zeroMs >= deadMs ? "checking" : "live";
+}
+
+/* '말한 구간 0:12' 처럼 숫자를 보여 줘도 되는 상태인가(측정이 살아 있음) */
+export function tapLive(phase) { return phase === "live"; }
+
+/* 예약 바·배지에 쓸 '말한 구간' 한 줄.
+   숫자는 측정이 살아 있을 때만 보여 주고, 아니면 '확인 중'/'신호 없음'으로 정직하게 적는다. */
+const clock = (sec) => {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+export function speechLabel({ ready = false, tapState = "live", signalDead = false, speechSec = 0, speechFromSec = 0, elapsedSec = 0 } = {}) {
+  if (signalDead) return "말한 구간 — · 마이크 신호 없음";
+  if (tapState === "interrupted") return "말한 구간 — · 마이크 중단됨(전화·Siri)";
+  if (tapState === "dead" || tapState === "off") return "말한 구간 확인 중 · 화면을 탭하세요";
+  if (!ready) return "말한 구간 확인 중";
+  const body = `말한 구간 ${clock(speechSec)}`;
+  return (speechFromSec || 0) > 0 ? `${body} (측정 ${clock(speechFromSec)}부터)` : body;
+}
+
 /* ── v1.7: 업로드 재전송 큐 ───────────────────────────────────────────
    오프라인·토큰 만료로 드라이브 업로드가 실패한 녹음은 IndexedDB 에 남는다.
    그 큐를 언제 다시 보낼지: 온라인·화면이 보일 때, 실패할수록 간격을 늘린다(최대 10분). */

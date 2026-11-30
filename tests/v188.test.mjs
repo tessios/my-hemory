@@ -15,12 +15,14 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = readFileSync(join(root, "js", "app.js"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
-test("버전 1.8.8 — version.json·서비스워커·config 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.8.8");
+test("버전 — version.json·서비스워커·config 가 함께 올라간다", () => {
+  // v1.8.9 이후: 특정 버전을 고정하면 다음 배포에서 이 테스트가 깨지므로,
+  //   세 파일이 '같은 버전'을 가리키는지를 본다(올릴 때 하나라도 빠지면 실패).
+  assert.match(ver.version, /^1\.8\.\d+$/);
   const sw = readFileSync(join(root, "sw.js"), "utf8");
-  assert.match(sw, /hemory-v1\.8\.8/);
+  assert.ok(sw.includes(`hemory-v${ver.version}`), sw.match(/hemory-v[\d.]+/)?.[0]);
   const cfg = readFileSync(join(root, "js", "config.js"), "utf8");
-  assert.match(cfg, /version:\s*"1\.8\.8"/);
+  assert.match(cfg, new RegExp(`version:\\s*"${ver.version.replace(/\./g, "\\.")}"`));
 });
 
 test("카드 하단: 화자 2명 + 미확인 문장 수", () => {

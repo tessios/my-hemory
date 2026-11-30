@@ -103,12 +103,16 @@ input,textarea{font:inherit;color:inherit}
 .lp-sub{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lp-sub b{color:var(--ink-2);font-weight:600}
 .lp-wave{
-  flex:0 0 46%;align-self:stretch;opacity:.5;
-  background-image:radial-gradient(circle at 1px 1px, rgba(215,240,190,.55) 1px, transparent 1.4px);
-  background-size:5px 5px;
-  -webkit-mask-image:linear-gradient(90deg, transparent 0%, rgba(0,0,0,.25) 22%, #000 62%);
-  mask-image:linear-gradient(90deg, transparent 0%, rgba(0,0,0,.25) 22%, #000 62%);
+  flex:0 0 42%;align-self:stretch;display:flex;align-items:center;justify-content:flex-end;gap:2.5px;
+  padding-right:10px;opacity:.9;
+  -webkit-mask-image:linear-gradient(90deg, transparent 0%, rgba(0,0,0,.35) 18%, #000 55%);
+  mask-image:linear-gradient(90deg, transparent 0%, rgba(0,0,0,.35) 18%, #000 55%);
 }
+/* v1.8.9: 대기(점선) → 녹음(목소리 따라 움직이는 막대) */
+.lp-wave i{flex:1;min-width:2px;max-width:5px;height:3px;border-radius:2px;background:rgba(215,240,190,.5);transition:height .09s linear,background .2s ease}
+.lp-wave[data-s="live"] i{background:var(--acc)}
+.lp-wave[data-s="dead"] i{background:rgba(255,99,99,.55)}
+.lp-wave[data-s="off"] i{background:rgba(215,240,190,.42)}
 
 /* ── 날짜 네비게이션 ─────────────────────────── */
 .datenav{display:flex;align-items:center;justify-content:space-between;padding:6px 18px 2px}
@@ -474,6 +478,11 @@ input,textarea{font:inherit;color:inherit}
 .ab-main b{display:block;font-size:12.5px;font-weight:600}
 .ab-main span{display:block;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ab-stop{flex:0 0 auto;font-size:12px;font-weight:600;padding:7px 12px;border-radius:10px;background:rgba(255,255,255,.1);color:var(--ink)}
+/* v1.8.9 — 예약 배너의 실시간 레벨 그래프(목소리 크기) */
+.ab-wave{flex:0 0 auto;display:flex;align-items:center;gap:2px;height:20px;width:56px}
+.ab-wave i{flex:1;min-width:2px;height:3px;border-radius:2px;background:var(--acc);opacity:.85;transition:height .09s linear,background .2s ease}
+.ab-wave[data-s="dead"] i{background:rgba(255,99,99,.6);height:3px!important}
+.ab-wave[data-s="off"] i{background:rgba(255,255,255,.22)}
 .ab-again{flex:0 0 auto;font-size:12px;font-weight:600;padding:7px 12px;border-radius:10px;background:var(--acc);color:#0b0b0c}
 .ab-dot.muted{background:var(--muted);animation:none}
 
