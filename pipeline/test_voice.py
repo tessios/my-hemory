@@ -258,7 +258,39 @@ class TestV185Fixes(unittest.TestCase):
         self.assertEqual(out.size, 0, "주 방법이 실패하면 MFCC 로 섞지 않고 빈 벡터")
 
 
-class TestLearnTrim(unittest.TestCase):
+class TestSplitMixed(unittest.TestCase):
+    """v1.8.8 — 두 사람이 섞인 클러스터를 쪼개 라벨 순도를 지킨다."""
+
+    def test_splits_mixed_cluster(self):
+        a = [vec(1, noise=0.02) for _ in range(3)]
+        b = [vec(9, noise=0.02) for _ in range(3)]
+        labels = hv.split_mixed_clusters([hv.l2(v) for v in a + b], [0] * 6)
+        self.assertEqual(len(set(labels)), 2, labels)
+        self.assertEqual(len(set(labels[:3])), 1, "같은 사람은 한쪽에")
+        self.assertEqual(len(set(labels[3:])), 1, "다른 사람은 다른 쪽에")
+        self.assertNotEqual(labels[0], labels[3])
+
+    def test_keeps_cohesive_cluster(self):
+        same = [vec(1, noise=0.01) for _ in range(6)]
+        labels = hv.split_mixed_clusters([hv.l2(v) for v in same], [0] * 6)
+        self.assertEqual(len(set(labels)), 1, "응집한 클러스터는 그대로 둔다")
+
+    def test_small_cluster_left_alone(self):
+        v = [vec(1), vec(9), vec(5)]
+        labels = hv.split_mixed_clusters(v, [0, 0, 0])
+        self.assertEqual(len(set(labels)), 1, "문장이 적으면 쪼개지 않는다")
+
+    def test_mixed_input_becomes_pure_speakers(self):
+        # 두 사람이 4문장씩 섞여 한 클러스터에 들어간 상황을 재현
+        truth = ["A"] * 4 + ["B"] * 4
+        vs = [vec(1, noise=0.03) for _ in range(4)] + [vec(9, noise=0.03) for _ in range(4)]
+        labels = hv.split_mixed_clusters([hv.l2(v) for v in vs], [0] * 8)
+        for lab in set(labels):
+            names = {truth[i] for i in range(8) if labels[i] == lab}
+            self.assertEqual(len(names), 1, f"클러스터 {lab} 에 두 사람이 섞였다: {names}")
+
+
+class TestCoreSelection(unittest.TestCase):
     def test_learn_drops_outlier_segments(self):
         import hemory_pipeline as hp
         import tempfile

@@ -76,6 +76,8 @@ MAX_CORE_SPEAKERS = 4        # 한 녹음에서 화자로 세울 최대 인원
 CORE_MIN_SEC = 6.0           # 핵심 화자 자격: 이만큼은 말해야 한다
 CORE_MIN_SEGMENTS = 2        # 한 문장짜리 파편은 화자로 세우지 않는다
 CORE_MIN_SHARE = 0.03        # 전체 말소리의 3% 이상
+SPLIT_MIN_MEMBERS = 4        # 섞임 검사: 문장이 이만큼 모인 클러스터만 들여다본다
+SPLIT_COHESION = 0.70        # 클러스터 안 평균 코사인이 이보다 낮으면 한 사람으로 보기 어렵다(→ 2-means 로 쪼갠다)
 UNKNOWN_SPEAKER = ""         # 화자 미확인 — 앱이 이 빈 라벨을 '화자 미확인'으로 보여 준다
 MIN_LEARN_SEC = 2.0          # 학습(색인 갱신)에 쓰는 최소 구간
 MIN_LEARN_TOTAL_SEC = 10.0   # 기록 하나가 색인에 기여하려면 그 이름으로 이만큼은 말했어야 한다
@@ -361,6 +363,71 @@ def cluster_centroids(vectors: list[np.ndarray], labels: list[int]) -> dict[int,
             continue
         out.setdefault(lab, []).append(np.asarray(v, dtype=np.float32))
     return {k: l2(np.mean(vs, axis=0)) for k, vs in out.items()}
+
+
+def cluster_cohesion(vectors: list[np.ndarray]) -> float:
+    """클러스터 안 문장끼리의 평균 코사인 — 높을수록 '한 사람'으로 믿을 만하다."""
+    good = [np.asarray(v, dtype=np.float32) for v in vectors if np.size(v)]
+    if len(good) < 2:
+        return 1.0
+    sims = [cosine(good[i], good[j]) for i in range(len(good)) for j in range(i + 1, len(good))]
+    return float(np.mean(sims)) if sims else 1.0
+
+
+def _two_means(vectors: list[np.ndarray], iters: int = 20) -> list[int]:
+    """2-means(유클리드) — 가장 먼 두 문장에서 시작해 결정적으로 나는 분할."""
+    X = np.array([np.asarray(v, dtype=np.float32) for v in vectors])
+    n = len(X)
+    if n < 2:
+        return [0] * n
+    d = ((X[:, None, :] - X[None, :, :]) ** 2).sum(axis=2)
+    i, j = np.unravel_index(int(np.argmax(d)), d.shape)
+    C = np.stack([X[i], X[j]])
+    lab = np.zeros(n, dtype=int)
+    for _ in range(iters):
+        lab = ((X[:, None, :] - C[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
+        for k in (0, 1):
+            if (lab == k).any():
+                C[k] = X[lab == k].mean(axis=0)
+    return [int(x) for x in lab]
+
+
+def split_mixed_clusters(vectors: list[np.ndarray], labels: list[int],
+                         min_members: int = SPLIT_MIN_MEMBERS,
+                         max_cohesion: float = SPLIT_COHESION) -> list[int]:
+    """그리디 클러스터링은 뒤에 온 문장을 기존 중심으로 흡수해 두 사람을 한 덩어리로
+    만들 수 있다(2026-11-30 실측: 4명이 섞인 6문장 클러스터). 문장이 충분히 모였는데
+    안쪽 응집도가 낮으면 2-means 로 한 번 쪼개 본다 — 라벨이 붙은 문장의 순도를 지키는 쪽.
+
+    맥 실측(17:52, 정답 2명): 쪼개지 않으면 상위 화자 순도 0.722, 쪼개면 0.923.
+    """
+    groups: dict[int, list[int]] = {}
+    for pos, lab in enumerate(labels):
+        if lab >= 0:
+            groups.setdefault(lab, []).append(pos)
+    out = list(labels)
+    next_lab = (max(groups) + 1) if groups else 0
+    for lab, members in groups.items():
+        if len(members) < min_members:
+            continue
+        if cluster_cohesion([vectors[p] for p in members]) >= max_cohesion:
+            continue
+        sub = _two_means([vectors[p] for p in members])
+        if len(set(sub)) < 2:
+            continue
+        halves = {k: [members[q] for q in range(len(members)) if sub[q] == k] for k in (0, 1)}
+        if not all(halves.values()):
+            continue
+        for p in halves[0]:
+            out[p] = lab
+        for p in halves[1]:
+            out[p] = next_lab
+        next_lab += 1
+    order: dict[int, int] = {}
+    for lab in out:
+        if lab >= 0 and lab not in order:
+            order[lab] = len(order)
+    return [order.get(lab, -1) if lab >= 0 else -1 for lab in out]
 
 
 # ── 목소리 색인 ──────────────────────────────────────────────────
@@ -747,6 +814,7 @@ def assign_speakers(segs: list[dict], wav: np.ndarray, embedder: Embedder, vp: d
     multi = _likely_multi(vecs)
     cen = center_vectors(vecs) if multi else vecs
     labels = cluster_embeddings(cen, threshold=cluster_threshold)
+    labels = split_mixed_clusters(cen, labels)        # 두 사람이 섞인 덩어리 한 번 쪼개기(순도 방어)
     centroids = cluster_centroids(vecs, labels)       # ★ 매칭은 색인 표본(평균을 빼지 않은 벡터)과 같은 공간에서
     sec_by_cluster: dict[int, float] = {}
     n_by_cluster: dict[int, int] = {}
