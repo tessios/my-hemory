@@ -426,7 +426,7 @@ function repairAudio({ gesture = false, force = false } = {}) {
   try { next.resume?.().catch(() => {}); } catch {}    // 제스처 안이면 같은 동기 구간에서 바로 running
   kickSilent(next);                                    // 새 컨텍스트 직후 kick
   if (R.ctx !== next) R.retargetAudio?.();             // 녹음기를 먼저 옮기고
-  try { if (cur && cur !== next && cur.state !== "closed") cur.close().catch(() => {}); } catch {}   // 그다음 옛 것(누수 방지)
+  try { if (cur && cur !== next && cur.state !== "closed") { const q = cur.close(); q?.catch?.(() => {}); } } catch {}   // 그다음 옛 것(누수 방지)
   if (gesture) _audioRepairFails = 0;
   /* 새 컨텍스트는 iOS 에서 suspended 로 생겼다가 비동기로 running 이 된다 — 그 자리에서
      판정하면 살아날 컨텍스트도 실패로 세어 상한을 태운다. 2.5초 뒤 시계까지 보고 판정한다. */
@@ -4047,7 +4047,7 @@ function openRecorder({ autoStart = false } = {}) {
       bits.push(`<span class="rec-badge${recording() && R.speaking ? " on" : ""}">VAD${t}</span>`);
     } else if (recording() && R.wantVad && (R.stalledSec || 0) >= 6) {
       /* v1.9.4: 측정이 오래 멈춰 있으면(오디오 컨텍스트 굳음) 조용한 '확인 중' 대신 행동을 적는다 */
-      bits.push(`<span class="rec-badge">말한 구간 측정 멈춤 · 탭하면 재개</span>`);
+      bits.push(`<span class="rec-badge">측정 멈춤 · 탭하면 재개</span>`);
     } else if (recording() && R.wantVad) {
       // v1.6.1: iOS 가 AudioContext 를 잠가 아직 못 재고 있음 — 0초로 단정하지 않는다
       bits.push(`<span class="rec-badge">말한 구간 확인 중</span>`);

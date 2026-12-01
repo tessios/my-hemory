@@ -135,11 +135,11 @@ test("speechLabel — 측정 멈춤이 길면 할 일을 적는다(조용한 '�
   assert.equal(speechLabel({ ready: false, tapState: "checking", stalledSec: 3 }), "말한 구간 확인 중");
   assert.equal(
     speechLabel({ ready: false, tapState: "checking", stalledSec: 7 }),
-    "말한 구간 측정 멈춤 · 탭하면 재개",
+    "측정 멈춤 · 탭하면 재개",
   );
   assert.equal(
     speechLabel({ ready: false, tapState: "live", stalledSec: 7 }),
-    "말한 구간 측정 멈춤 · 탭하면 재개",
+    "측정 멈춤 · 탭하면 재개",
   );
   /* 죽은 탭·중단·신호 없음 안내가 더 구체적이면 그쪽이 먼저다 */
   assert.equal(speechLabel({ ready: false, tapState: "dead", stalledSec: 30 }), "말한 구간 확인 중 · 화면을 탭하세요");
@@ -172,17 +172,19 @@ test("_levelTick — state=running·시계 멈춤이면 stall 로 적고, 시계
 
   /* 오래 멈춰 있으면 문구가 바뀌고 앱에 (컨텍스트만) 복구를 요청한다 */
   R._stallSince = Date.now() - 9000;
+  R._lastLiveAt = Date.now() - 9000;
   await tick(260);
   assert.ok(R.stalledSec >= 8, `stalledSec(${R.stalledSec})`);
   assert.ok(reports.length >= 1, "onCtxStalled 로 앱에 알린다");
   assert.ok(reports[0].clockFrozen, "시계 정지임을 함께 알린다");
   assert.equal(
     speechLabel({ ready: R.speechReady, tapState: R.tapState, signalDead: R.signalDead, stalledSec: R.stalledSec }),
-    "말한 구간 측정 멈춤 · 탭하면 재개",
+    "측정 멈춤 · 탭하면 재개",
   );
 
   /* 시계가 다시 돈다 → 첫 틱 오판 없이 live 로 복귀하고 계수가 재개된다 */
   R._stallSince = Date.now() - 9000;
+  R._lastLiveAt = Date.now() - 9000;
   R.ctx.frozen = false;
   await tick(1600);
   assert.equal(R.tapState, "live", "시계가 돌면 스스로 live 로 돌아온다");

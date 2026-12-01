@@ -367,7 +367,7 @@ export function rebuildAudioContext() {
     sharedCtx = next;
     ctxNotify();
     /* 옛 컨텍스트는 조금 뒤에 닫는다 — 지금 닫으면 그 위의 analyser·VAD 가 오류를 낸다 */
-    if (stale && stale !== next) setTimeout(() => { try { stale.close?.(); } catch {} }, 4000);
+    if (stale && stale !== next) setTimeout(() => { try { const q = stale.close?.(); q?.catch?.(() => {}); } catch {} }, 4000);
     try { next.resume?.().catch(() => {}); } catch {}
     return next;
   } catch { return null; }
@@ -471,6 +471,7 @@ export class Recorder {
     this.onCtxStalled = null;       // ({ ms, state, clockFrozen }) => void — 컨텍스트만 다룬다
     this._measuredMs = 0;           // 이번 구간에서 측정이 살아 있던 시간(커버리지 계산용)
     this._lastLvlAt = 0;
+    this._lastLiveAt = 0;           // 마지막으로 '제대로 쟀던' 시각 — 문구가 '확인 중' 에 굳지 않게
     this._signalSeen = false;       // 0 이 아닌 샘플을 한 번이라도 봤는가(무음 오판 방지)
   }
 
@@ -642,6 +643,9 @@ export class Recorder {
     clearTimeout(this._tapSoon);
     this._tapSoon = setTimeout(() => {
       if (this.state !== "recording" || this.tapState !== "checking") return;
+      /* v1.9.4: 시계가 멈춘 컨텍스트에서는 analyser 버퍼가 마지막 값에 얼어 있어 0 이 아니다.
+         그 값을 '살아 있다'로 받아들이면 시계가 안 돌아도 live 로 올라가 숫자가 얼어붙는다. */
+      if ((this._clockStallMs || 0) >= 2000) return;
       const m = this._measure();
       if (m.rms != null && !m.zero) this._markTapLive();
     }, 120);
@@ -740,11 +744,15 @@ export class Recorder {
     return Date.now() - (this._ctMovedAt || 0) < 1500;
   }
 
-  /** 측정이 멈춰 있는 시간(초). 0 이면 정상 — 화면 문구가 조용한 '확인 중' 에 굳지 않게 쓴다. */
+  /** 측정이 멈춰 있는 시간(초). 0 이면 정상 — 화면 문구가 조용한 '확인 중' 에 굳지 않게 쓴다.
+      v1.9.4: 'stall 플래그가 켜져 있는 시간' 이 아니라 **마지막으로 제대로 쟀던 시각부터의 경과**로
+      잰다. 시계가 멈춘 새 컨텍스트를 계속 만들다 보면 live 와 checking 을 오가는 순간이 생기는데,
+      플래그 방식이면 그때마다 0 으로 돌아가 문구가 영영 안 바뀐다(12/01 프로브에서 확인). */
   get stalledSec() {
-    if (!this._stallSince) return 0;
-    if (this.tapState !== "checking" && this.tapState !== "live") return 0;
-    return Math.max(0, Math.floor((Date.now() - this._stallSince) / 1000));
+    if (this.speechReady) return 0;
+    const base = this._lastLiveAt || this.startedAt;
+    if (!base) return 0;
+    return Math.max(0, Math.floor((Date.now() - base) / 1000));
   }
 
   /** v1.9.4 — 실기기 진단(읽기 전용). 맥 Safari 웹 인스펙터에서 __hemoryDiag() 로 본다. */
@@ -754,7 +762,7 @@ export class Recorder {
       clockOk: this.ctxClockOk(), tapState: this.tapState, wantVad: this.wantVad, vad: this.vad,
       ctxRunning: this.ctxRunning, signalDead: this.signalDead, stalledSec: this.stalledSec,
       measuredSec: Math.round((this._measuredMs || 0) / 1000), sameCtx: this.ctx === this._ctOwner,
-      watch: !!this._ctxWatch,
+      watch: !!this._ctxWatch, stallSince: this._stallSince || 0,
     };
   }
 
@@ -969,6 +977,11 @@ export class Recorder {
        옛 _lastCt 를 그대로 두면 새 컨텍스트가 한동안 '멈춤'으로 오판된다(클로드 지적). */
     if (this.ctx !== this._ctOwner) { this._ctOwner = this.ctx; this._lastCt = -1; this._ctMovedAt = now; }
     if (ct > (this._lastCt ?? -1) + 1e-9) { this._lastCt = ct; this._ctMovedAt = now; }
+    /* v1.9.4: 이 틱이 실제로 돈 시각·간격은 **맨 앞에서** 잰다. stall 분기에서 return 해도
+       '레벨 루프가 살아 있다'는 사실은 남아야 하고(안 그러면 ctxClockOk 가 계속 '모름'),
+       커버리지는 이 간격으로 누적한다. */
+    const lvlDt = this._lastLvlAt ? Math.min(1000, Math.max(0, now - this._lastLvlAt)) : 0;
+    this._lastLvlAt = now;
     this._clockStallMs = Math.max(0, now - (this._ctMovedAt || now));
 
     const m = this._measure();
@@ -1068,10 +1081,8 @@ export class Recorder {
        예전에는 _markTapLive 전이에서만 vad 가 돌아와, live 인데 speechReady 가 false 인
        상태가 남으면 영원히 숫자가 안 쌓였다. */
     if (this.tapState === "live" && this.wantVad && !this.vad) this._onCtxRunning({ keep: true });
-    /* 측정이 실제로 살아 있던 시간을 누적한다(커버리지 — 틱이 밀려도 부풀지 않게 1초 상한). */
-    const dtLvl = this._lastLvlAt ? Math.min(1000, Math.max(0, now - this._lastLvlAt)) : 0;
-    if (this.speechReady) this._measuredMs += dtLvl;
-    this._lastLvlAt = now;
+    /* 측정이 실제로 살아 있던 시간을 누적한다(커버리지). */
+    if (this.speechReady) { this._measuredMs += lvlDt; this._lastLiveAt = now; }
 
     const rms = m.rms || 0;
     this.maxRms = Math.max(this.maxRms ?? 0, rms);
@@ -1126,6 +1137,7 @@ export class Recorder {
     this._stallLabeled = false;
     this._measuredMs = 0;
     this._lastLvlAt = 0;
+    this._lastLiveAt = Date.now();
     this._signalSeen = false;
     this._buildTap();
     // v1.6.1: 예약·엎기처럼 사용자 제스처 없이 시작하면 iOS 가 AudioContext 를
@@ -1389,6 +1401,7 @@ export class Recorder {
     this.speechFromSec = this.vad ? 0 : null;
     this._measuredMs = 0;             // v1.9.4: 새 구간의 커버리지를 새로 센다
     this._lastLvlAt = 0;
+    this._lastLiveAt = Date.now();
     this.maxRms = this.ctxRunning ? 0 : null;
     this.noSignalMs = 0;
     this._sigAlerted = false;
@@ -1448,6 +1461,7 @@ export class Recorder {
     this.speechFromSec = this.vad ? 0 : null;
     this._measuredMs = 0;             // v1.9.4: 새 구간의 커버리지를 새로 센다
     this._lastLvlAt = 0;
+    this._lastLiveAt = Date.now();    // 새 구간은 이 시점부터 '측정 안 됨' 을 센다
     this._signalSeen = false;
     this.maxRms = this.ctxRunning ? 0 : null;
     this.noSignalMs = 0;

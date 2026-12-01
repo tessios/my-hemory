@@ -149,7 +149,7 @@ export function speechLabel({ ready = false, tapState = "live", signalDead = fal
   /* v1.9.4 — 측정이 오래 멈춰 있으면(오디오 컨텍스트가 굳은 채 안 풀림) 조용한 '확인 중' 대신
      무엇을 하면 되는지 적는다. 이때도 녹음(원본 스트림)은 계속되고 있다.
      12/01 13:21 IMG_7477: 34분 동안 이 문구만 떠 있어 사용자가 상태를 알 수 없었다. */
-  if (!ready && stalledSec >= STALL_LABEL_SEC) return "말한 구간 측정 멈춤 · 탭하면 재개";
+  if (!ready && stalledSec >= STALL_LABEL_SEC) return "측정 멈춤 · 탭하면 재개";
   if (!ready) return "말한 구간 확인 중";
   const body = `말한 구간 ${clock(speechSec)}`;
   return (speechFromSec || 0) > 0 ? `${body} (측정 ${clock(speechFromSec)}부터)` : body;
