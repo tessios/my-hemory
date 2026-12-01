@@ -21,12 +21,12 @@ const recSrc = readFileSync(join(root, "js", "record.js"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 test("버전 1.9.0 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.2");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.2/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.2"/);
+  assert.equal(ver.version, "1.9.3");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.3/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.3"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.2/);
-  assert.match(html, /app\.css\?v=1\.9\.2/);
+  assert.match(html, /app\.js\?v=1\.9\.3/);
+  assert.match(html, /app\.css\?v=1\.9\.3/);
 });
 
 /* ── ① 탭 판정(tapNext) — '정확히 0' 만 죽음으로 본다 ─────────────────
@@ -88,23 +88,30 @@ test("회전은 앱 안에서 한 번에 하나 — 동시 호출이 같은 파�
 test("복귀 — 마이크가 살아 있을 때만 회전한다(v1.7.0 자동 마이크 보존)", () => {
   const fn = appSrc.slice(appSrc.indexOf("async function resumeRecordingAfterBackground()"));
   const body = fn.slice(0, fn.indexOf("\n}", 0) + 2);
-  const iLive = body.indexOf("if (micStatus().live)");
+  const iLive = body.indexOf("micStatus().live");
   const iRotate = body.indexOf("await rotateIfDue()");
   assert.ok(iLive >= 0 && iRotate > iLive, "회전이 마이크 확인 뒤에 와야 한다");
   assert.match(body, /resumeMicAfterBackground\(\)/);
   assert.match(body, /rescueRecording\("resume"\)/);
   assert.doesNotMatch(appSrc, /R\.ctxRunning = R\.ctx\?\.state === "running"/);
+  /* v1.9.3: 대여가 살아 있어도 스트림이 바뀌었으면 옮긴다 — '나갔다 오면 마이크 연결해도 빨간불' */
+  assert.match(body, /syncRecorderStream\("resume"/);
+  assert.match(body, /micStream\(\) !== R\.stream/);
 });
 
-test("마이크 복구 — 새 스트림을 받은 뒤 회전하고, 옛 트랙은 마지막에 정리", () => {
+test("마이크 복구 — 새 스트림은 원자적으로 회전하며 옮기고, 옛 트랙은 마지막에 정리", () => {
   const i = appSrc.indexOf("async function recoverMicStream");
-  const body = appSrc.slice(i, i + 2600);
+  const body = appSrc.slice(i, i + 3400);
   const iOpen = body.indexOf("await reopenMic()");
-  const iAdopt = body.indexOf("S.recorder.adoptStream(r.stream)");
-  const iRotate = body.indexOf("await segRotate()");
+  const iRotate = body.indexOf("await segRotate({ stream: r.stream })");
   const iStop = body.indexOf("stopTracks(prev)");
-  assert.ok(iOpen > 0 && iAdopt > iOpen && iRotate > iAdopt && iStop > iRotate, "열기 → 교체 → 회전 → 옛 트랙 정리 순서");
+  assert.ok(iOpen > 0 && iRotate > iOpen && iStop > iRotate, "열기 → 교체(회전) → 옛 트랙 정리 순서");
+  /* v1.9.3: 대여가 살아 있으면 getUserMedia 를 다시 부르지 않고 그 스트림을 쓴다 */
+  assert.match(body, /const lease = micStatus\(\)\.live \? micStream\(\) : null/);
+  assert.ok(body.indexOf("await segRotate({ stream: lease })") < iOpen, "대여 채택이 새로 열기보다 먼저");
   assert.match(recSrc, /return \{ \.\.\.r, old: old && old !== mic\.stream \? old : null \}/);
+  /* v1.9.3: 녹음기를 새 스트림으로 옮기는 일은 rotateTo 하나의 원자적 동작이다 */
+  assert.match(recSrc, /async rotateTo\(stream\)/);
 });
 
 test("탭 복구 — 다시 붙인 직후에 동기로 재지 않고, 실패해도 ctxRunning 을 강제로 내리지 않는다", () => {

@@ -227,6 +227,9 @@ const rec = await import("../js/record.js");
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 test("마이크를 열면 '허용한 적 있음'을 기억한다 — 다음 실행의 자동 시도 근거", async () => {
+  /* 실행 환경이 실제 localStorage 를 제공하는 경우(Deno 등) 이전 실행의 값이 남아 있을 수 있다 —
+     '처음 여는 상황'을 만들기 위해 이 키만 지운다(가짜 저장소든 실제 저장소든 동작 같다). */
+  try { localStorage.removeItem("hemory.micAllowed"); } catch {}
   assert.equal(rec.micEverAllowed(), false);
   const r = await rec.acquireMic();
   assert.equal(r.ok, true);

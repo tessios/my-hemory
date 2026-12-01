@@ -22,6 +22,14 @@ const MIC_CONSTRAINTS = { audio: { echoCancellation: true, noiseSuppression: tru
 const TAP_RETRY_MS = TAP_RETRY_BASE_MS;
 const TAP_MAX_RETRY_MS = 120000;
 
+/* v1.9.3 — 녹음기가 물고 있는 스트림이 죽었을 때 앱에 알리는 조건.
+   iOS 는 앱을 다녀오면 옛 트랙을 muted/ended 로 만들고 **새 스트림**을 준다. 그런데 녹음기가
+   옛 스트림을 계속 물고 있으면 소리는 담기지 않고 레벨·말한 구간만 0(빨간 막대)이 된다.
+   예전에는 이 경우 아무 것도 하지 않고 return 해서 앱이 영영 몰랐다 → onStreamLost 로 알린다.
+   STREAM_LOST_GAP_MS: 알림 폭주 방지(앱이 옮기지 못하는 상황에서 1.5초마다 부르지 않게). */
+const STREAM_LOST_MS = 1500;
+const STREAM_LOST_GAP_MS = 8000;
+
 const mic = { stream: null, state: "idle", boundTrack: null, listeners: new Set(), backgrounded: false, reopening: null, opening: null, epoch: 0 };
 
 /* 이 사이트에서 마이크를 한 번이라도 연 적이 있는가 — 안내 문구 선택에만 쓴다(권한 판정 아님). */
@@ -324,12 +332,44 @@ let sharedCtx = null;
 export function audioContextIfAny() {
   try { return sharedCtx && sharedCtx.state !== "closed" ? sharedCtx : null; } catch { return null; }
 }
-export function unlockAudio() {
+
+/* ── v1.9.3: 굳은 컨텍스트 교체 ────────────────────────────────────────
+   iOS 는 백그라운드 복귀·권한 창·통화 뒤에 AudioContext 를 'interrupted' 로 두고,
+   제스처 밖의 resume() 로는 돌아오지 않는 상태를 만든다. 그 컨텍스트에 붙은 analyser 는
+   계속 정확히 0 만 돌려주므로, 앱은 마이크가 살아 있는데도 '신호 없음(빨간 막대)'을 보여 준다.
+   예전 unlockAudio 는 closed 가 아니면 영원히 같은 컨텍스트를 재사용해 여기서 막혔다.
+   이제 force 로 새 컨텍스트를 만들고(제스처 안이면 바로 running), 바뀌었음을 알린다. */
+const ctxListeners = new Set();
+export function onAudioCtxChange(fn) { ctxListeners.add(fn); return () => ctxListeners.delete(fn); }
+function ctxNotify() { for (const fn of ctxListeners) { try { fn(sharedCtx); } catch {} } }
+
+/* 무조건 새로 만든다 — 'state 는 running 인데 currentTime 이 안 흐르거나 분석이 0' 일 때도
+   (샘플레이트 불일치·그래프가 당겨지지 않음) 이걸로 갈아탄다. */
+export function rebuildAudioContext() {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
-    if (!sharedCtx || sharedCtx.state === "closed") sharedCtx = new AC();
-    sharedCtx.resume?.().catch(() => {});
+    const stale = sharedCtx;
+    let next = null;
+    try { next = new AC(); } catch { return stale; }
+    sharedCtx = next;
+    ctxNotify();
+    /* 옛 컨텍스트는 조금 뒤에 닫는다 — 지금 닫으면 그 위의 analyser·VAD 가 오류를 낸다 */
+    if (stale && stale !== next) setTimeout(() => { try { stale.close?.(); } catch {} }, 4000);
+    try { next.resume?.().catch(() => {}); } catch {}
+    return next;
+  } catch { return null; }
+}
+
+export function unlockAudio({ force = false } = {}) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    const c = sharedCtx && sharedCtx.state !== "closed" ? sharedCtx : null;
+    if (!c) { sharedCtx = new AC(); ctxNotify(); }
+    const stuck = !!sharedCtx && (sharedCtx.state === "interrupted" || sharedCtx.state === "suspended");
+    if (force && stuck) return rebuildAudioContext();
+    try { sharedCtx.resume?.().catch(() => {}); } catch {}
     return sharedCtx;
   } catch { return null; }
 }
@@ -406,6 +446,10 @@ export class Recorder {
     this._measuredOnce = false;
     this._sink = null;
     this.onSignalDead = null;      // () => void — 스트림 자체가 무음일 때(마이크 다시 열기)
+    /* v1.9.3: 녹음기가 물고 있는 스트림이 끝났다/끊겼다 — 앱이 대여 스트림으로 옮기거나 새로 연다 */
+    this.onStreamLost = null;      // ({reason}) => void
+    this._streamDeadMs = 0;
+    this._streamLostAt = 0;
   }
 
   static get supported() {
@@ -537,26 +581,22 @@ export class Recorder {
       an.fftSize = 512;
       an.smoothingTimeConstant = 0.2;
       src.connect(an);
+      /* 출력 축(클로드 검토 2026-12-01, v1.9.3) — WebKit 이 MediaStreamDestination 만 물린
+         그래프를 복귀 뒤에도 계속 당긴다는 보장이 없다. gain(0)→destination 이 가장 보편적으로
+         당겨지는 경로이고, 이미 캡처 중이면 세션이 play-and-record 라 출력을 하나 더 연결해도
+         종류가 바뀌지 않는다. 그래서 destination 을 기본으로, 실패할 때만 스트림 목적지로 물러난다. */
       try {
+        const g = this.ctx.createGain();
+        g.gain.value = 0;
+        an.connect(g);
+        g.connect(this.ctx.destination);
+        this._sink = g;
+      } catch {
         if (typeof this.ctx.createMediaStreamDestination === "function") {
           const msDest = this.ctx.createMediaStreamDestination();
           an.connect(msDest);
           this._sink = msDest;
-        } else {
-          const g = this.ctx.createGain();
-          g.gain.value = 0;
-          an.connect(g);
-          g.connect(this.ctx.destination);
-          this._sink = g;
         }
-      } catch {
-        try {
-          const g = this.ctx.createGain();
-          g.gain.value = 0;
-          an.connect(g);
-          g.connect(this.ctx.destination);
-          this._sink = g;
-        } catch {}
       }
       this.src = src;
       this.analyser = an;
@@ -640,9 +680,21 @@ export class Recorder {
     if (this.state !== "recording" && this.state !== "paused") return false;
     this._tapBackoff = TAP_RETRY_MS;
     this._tapRetryAt = 0;
-    try { this.ctx?.resume?.(); } catch {}
-    this._reopenTap("gesture");
+    this.signalDead = false;           // v1.9.3: 제스처로 다시 잡는 중에는 '신호 없음'을 풀어 둔다
+    this._deadNotifyAt = 0;
+    /* iOS: 제스처 밖에서 굳은 컨텍스트는 resume 으로 안 살아나는 경우가 있다.
+       이 순간(제스처)이 새 컨텍스트를 만들어 깨울 수 있는 거의 유일한 기회다. */
+    const stalled = (this._clockStallMs || 0) >= 2000;
+    const c = stalled
+      ? rebuildAudioContext()
+      : unlockAudio({ force: this.ctx ? this.ctx.state !== "running" : false });
+    if (c && c !== this.ctx) { this.ctx = c; this._ownCtx = false; }
+    try { this.ctx?.resume?.().catch(() => {}); } catch {}
+    this._kickCtx();
+    this.ctxRunning = this.ctx?.state === "running";
+    this._buildTap();
     this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
+    this._notify();
     return true;
   }
 
@@ -664,7 +716,68 @@ export class Recorder {
     this.stream = stream;
     this.recStream = recorderStream(stream);
     this._bindTrackWatch();
+    /* v1.9.3: 새 스트림이 왔으면 '죽었다' 표시를 모두 지우고 탭을 새로 붙인다.
+       예전에는 signalDead 가 남아 새 스트림에서도 화면이 빨간 막대("마이크 신호 없음")로 굳었다. */
+    this.signalDead = false;
+    this._deadNotifyAt = 0;
+    this._tapFails = 0;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    this._tapZeroMs = 0;
+    this._streamDeadMs = 0;
+    this.maxRms = this.ctxRunning ? 0 : null;
+    this.noSignalMs = 0;
+    this._sigAlerted = false;
+    if (this.state === "recording" || this.state === "paused") {
+      this._lastCt = -1;
+      this._clockStallMs = 0;
+      this._buildTap();
+      this._notify();
+    }
     return true;
+  }
+
+  /* v1.9.3 — 공유 AudioContext 가 교체됐을 때 녹음기의 탭을 새 컨텍스트에 다시 붙인다.
+     iOS 는 백그라운드·권한 창·통화 뒤에 컨텍스트를 'interrupted' 로 굳혀 두고, 제스처 밖
+     resume() 로는 살아나지 않는 경우가 있다. 그때는 앱이 새 컨텍스트를 만들어 주고 여기서 갈아탄다. */
+  retargetAudio() {
+    const c = audioContextIfAny();
+    if (!c || c === this.ctx) return false;
+    this.ctx = c;
+    this._ownCtx = false;
+    this.signalDead = false;
+    this._deadNotifyAt = 0;
+    this._tapFails = 0;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    this._tapZeroMs = 0;
+    try { c.resume?.().catch(() => {}); } catch {}
+    if (this.state === "recording" || this.state === "paused") {
+      this.ctxRunning = c.state === "running";
+      this._lastCt = -1;
+      this._clockStallMs = 0;
+      this._buildTap();
+      this._notify();
+    }
+    return true;
+  }
+
+  /* 탭을 지금 바로 다시 붙인다(백오프 무시) — 앱의 복구 경로가 부른다. */
+  rebuildTap() {
+    if (this.state !== "recording" && this.state !== "paused") return false;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    try { this.ctx?.resume?.().catch(() => {}); } catch {}
+    const ok = this._buildTap();
+    this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
+    return ok;
+  }
+
+  _reportStreamLost(reason = "") {
+    const now = Date.now();
+    if (now - (this._streamLostAt || 0) < STREAM_LOST_GAP_MS) return;
+    this._streamLostAt = now;
+    try { this.onStreamLost?.({ reason, stream: this.stream }); } catch {}
   }
 
   _setGate(open) {
@@ -790,16 +903,34 @@ export class Recorder {
     const muted = !!track?.muted || (track ? track.enabled === false : false);
     const zero = m.rms != null && (m.zero || this._clockStallMs >= 2000);
 
-    if (hardStop) {
-      this.tapState = "dead";
+    /* v1.9.3 (클로드 검토) — 판정을 둘로 나눈다.
+       ‘마이크가 죽었다’와 ‘측정이 죽었다(컨텍스트)’를 구분한다. 스트림이 끝나거나 muted 면 ①,
+       그렇지 않은데 컨텍스트가 running 이 아니거나 currentTime 이 멈췄으면 ② 이다.
+       ②에서 tapFails 를 쌓아 signalDead(마이크 재오픈)로 넘기면 마이크만 버리고 같은 실패를
+       반복한다 — 그래서 ②는 ‘checking’으로 두고 앱의 컨텍스트 복구(repairAudio)에 맡긴다. */
+    /* MediaRecorder 가 스스로 멈춘 경우(트랙 ended)도 '스트림을 잃었다'로 본다 —
+       예전에는 이걸 몰라서 시간만 흐르고 담기는 것이 없는 파일이 만들어졌다. */
+    const recStopped = !!this.rec && this.rec.state === "inactive";
+    if (hardStop || muted || recStopped) {
+      this.tapState = hardStop || recStopped ? "dead" : "interrupted";
       this.ctxRunning = false;
       this.vad = false;
-      return;                 // 스트림이 끝났다 — 앱의 복구 경로가 맡는다
+      /* v1.9.3: 예전엔 여기서 조용히 return 해 앱이 영영 몰랐다(빨간 막대가 계속 남던 원인).
+         1.5초 넘게 이어지면 한 번(8초 간격) 앱에 알려 스트림을 옮기거나 다시 열게 한다. */
+      this._streamDeadMs = (this._streamDeadMs || 0) + 200;
+      if (this._streamDeadMs >= STREAM_LOST_MS) {
+        this._streamDeadMs = 0;
+        this._reportStreamLost(hardStop ? "ended" : muted ? "muted" : "recorder-stopped");
+      }
+      return;
     }
-    if (muted) {
-      this.tapState = "interrupted";   // 전화·Siri 등 — 0 을 '죽음'으로 보지 않는다
+    this._streamDeadMs = 0;
+
+    const ctxStalled = !this.ctx || this.ctx.state !== "running" || (this._clockStallMs || 0) >= 2000;
+    if (ctxStalled) {
       this.ctxRunning = false;
       this.vad = false;
+      if (this.tapState !== "checking") { this.tapState = "checking"; this._reviveCheckAt = now + TAP_CHECK_MS; this._notify(); }
       return;
     }
 
@@ -1153,6 +1284,71 @@ export class Recorder {
     this._clockStallMs = 0;
     this._buildTap();          // 새 그래프 — 회전 직후 죽은 탭이 남지 않게
     this._tapRetryAt = 0;
+    if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
+    this._notify();
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };
+  }
+
+  /** 얘기된 스트림으로 바꾸면서 지금까지의 파일을 마감한다(v1.9.3) — 한 번의 원자적 동작.
+      순서(클로드 검토): 새 MediaRecorder 를 새 스트림으로 **먼저** 시작 → 옛 녹음기 requestData/stop →
+      stop 이벤트(또는 2초 제한)를 기다려 파일로 묶는다. 이렇게 해야 빈틈이 생기지 않고,
+      iOS 에서 ended 트랙의 stop 이벤트가 안 오더라도 모아 둔 청크를 잃지 않는다.
+      옛 트랙 stop 은 호출한 앱이 파일 저장이 끝난 뒤에 한다. */
+  async rotateTo(stream) {
+    if (!stream) return null;
+    if (this.state !== "recording" || !this.rec || !this.recStream) { this.adoptStream(stream); return null; }
+    const duration = (Date.now() - this.startedAt) / 1000;
+    const speech = this.vad ? Math.min(this.speechSec, duration) : null;
+    const from = this.vad ? (this.speechFromSec ?? 0) : null;
+    const maxRms = this.maxRms;
+    const silentAlerted = this._sigAlerted;
+    const prev = this.rec;
+    const prevTag = prev._hemoryTag || 1;
+    const prevChunks = this.chunks;
+
+    /* ① 새 스트림으로 새 녹음기를 먼저 시작 — 녹음이 끊기는 구간을 만들지 않는다 */
+    this._unbindTrackWatch();
+    this.stream = stream;
+    this.recStream = recorderStream(stream);
+    this._bindTrackWatch();
+    const made = this._makeRecorder(this.recStream);
+    this.rec = made.rec;
+    this.chunks = made.chunks;
+    try { this.rec.start(1000); } catch (e) { console.warn("rotateTo start", e); }
+    this.elapsed = 0;
+    this.startedAt = Date.now();
+    this.state = "recording";
+    this.speechSec = 0;
+    this.speechFromSec = this.vad ? 0 : null;
+    this.maxRms = this.ctxRunning ? 0 : null;
+    this.noSignalMs = 0;
+    this._sigAlerted = false;
+
+    /* ② 옛 녹음기 마감 */
+    await new Promise((resolve) => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; resolve(); } };
+      prev.onstop = fin;
+      try { prev.requestData?.(); } catch {}
+      try { if (prev.state !== "inactive") prev.stop(); else fin(); } catch { fin(); }
+      setTimeout(fin, 2000);
+    });
+    try { prev.ondataavailable = null; } catch {}
+    const type = this.mime || "audio/mp4";
+    const blob = new Blob(prevChunks, { type });
+
+    /* ③ 새 회차의 측정·죽음 표시 초기화 */
+    this.signalDead = false;
+    this._deadNotifyAt = 0;
+    this._tapFails = 0;
+    this._tapBackoff = TAP_RETRY_MS;
+    this._tapRetryAt = 0;
+    this._tapZeroMs = 0;
+    this._streamDeadMs = 0;
+    this._lastCt = -1;
+    this._clockStallMs = 0;
+    this._measuredOnce = false;
+    this._buildTap();
     if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
     this._notify();
     return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };

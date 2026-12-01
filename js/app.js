@@ -4,7 +4,7 @@ import { drive, AuthError } from "./drive.js";
 import { store } from "./store.js";
 import { buildIndex, search as doSearch, evidence, keywords, highlight } from "./search.js";
 import { ask as askGemini, transcribe as geminiTranscribe, hasGemini } from "./qa.js";
-import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, acquireMic, releaseMic, reopenMic, micStatus, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead, micHeld } from "./record.js";
+import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, rebuildAudioContext, acquireMic, releaseMic, reopenMic, micStatus, micStream, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead, micHeld, audioContextIfAny } from "./record.js";
 import { FlipWatcher } from "./flip.js";
 import { flipBootPlan, resumePlan, RESUME_GAP_MS } from "./flow.js";
 import {
@@ -327,6 +327,74 @@ function scheduleResume(delay = 350) {
   _resumeTimer = setTimeout(() => { _resumeTimer = null; resumeAfterBackground(); }, delay);
 }
 
+/* ── v1.9.3: 녹음기와 마이크 대여의 스트림 맞추기 ──────────────────────
+   iOS 는 앱을 다녀오거나 권한을 다시 허용하면 **새 스트림**을 준다. 녹음기(MediaRecorder·
+   analyser)가 옛 스트림을 물고 있으면 소리는 담기지 않고 레벨만 0(빨간 막대)·"마이크 신호
+   없음"이 된다. 사용자 보고: "나갔다가 들어오면 마이크연결해도 연결안되고 빨간색 남는거 같음".
+   순서는 v1.8.9 복구와 같다: 새 스트림으로 옮기기 → 지금 파일 마감(회전) → 그 뒤 옛 트랙 정리. */
+let _streamSyncBusy = false;
+async function syncRecorderStream(reason = "") {
+  const R = S.recorder;
+  if (S.mode !== "live" || _streamSyncBusy || _micRecoverBusy) return false;   // 두 복구 경로가 겹치지 않게
+  if (R.state !== "recording" && R.state !== "paused") return false;
+  if (S.auto.stopping) return false;
+  if (!micStatus().live) return false;
+  const lease = micStream();
+  if (!lease || lease === R.stream) return false;
+  _streamSyncBusy = true;
+  try {
+    if (S.seg.rotating) { try { await S.seg.rotating; } catch {} }
+    if (R.state !== "recording" && R.state !== "paused") return false;   // [종료] 와의 경합
+    const old = R.stream;
+    await segRotate({ stream: lease });          // 새 스트림으로 원자적 교체 + 옛 파일 마감
+    if (old && old !== lease) stopTracks(old);   // 파일을 저장한 뒤에야 옛 트랙을 정리한다
+    try { R.verifyTap?.(); } catch {}
+    renderAutoBar();
+    if (S.res.on) renderResBar();
+    console.info("recorder stream synced", reason);
+    return true;
+  } catch (e) {
+    console.warn("stream sync failed", e);
+    return false;
+  } finally { _streamSyncBusy = false; }
+}
+
+/* ── v1.9.3: 굳은 AudioContext 살리기 ─────────────────────────
+   iOS 는 백그라운드·권한 창·통화 뒤에 공유 컨텍스트를 'interrupted'/'suspended' 로 둔다.
+   그 위의 analyser 는 정확히 0 만 돌려주므로 마이크가 살아 있는데도 빨간 막대가 된다.
+   제스처 안에서는 새 컨텍스트를 만들어 바로 깨우고, 밖에서는 일정 간격으로만 시도한다. */
+let _audioRepairAt = 0;
+let _audioRepairFails = 0;
+function repairAudio({ gesture = false, force = false } = {}) {
+  const R = S.recorder;
+  if (!R || (R.state !== "recording" && R.state !== "paused")) return false;
+  const now = Date.now();
+  const cur = audioContextIfAny();
+  if (cur?.state === "running") {
+    _audioRepairFails = 0;
+    if (R.ctx !== cur) R.retargetAudio?.();
+    else if (R.tapState !== "live") R.rebuildTap?.();
+    return true;
+  }
+  if (R.tapState === "live" && !force) return true;             // 아직 살아 있음 — 건드리지 않는다
+  if (!gesture && now - _audioRepairAt < 6000) return false;   // 배터리·컨텍스트 남용 방지
+  _audioRepairAt = now;
+  try { cur?.resume?.().catch(() => {}); } catch {}
+  /* v1.9.3 (클로드 검토): resume 이 조용히 실패하면 새 컨텍스트로 갈아탄다.
+     캡처가 살아 있는 동안에는 제스처 없이 만든 컨텍스트도 running 으로 시작할 수 있다.
+     그래도 안 살아나면(진짜 iOS) 두 번까지만 만들고, 그 뒤엔 탭을 기다린다(컨텍스트 남용 방지). */
+  const rebuild = force || gesture || _audioRepairFails < 2;
+  let next = cur;
+  if (rebuild) {
+    next = rebuildAudioContext() || cur;
+    if (next && next.state === "running") _audioRepairFails = 0;
+    else _audioRepairFails++;
+  }
+  if (gesture) _audioRepairFails = 0;
+  if (next && R.ctx !== next) R.retargetAudio?.();
+  return next?.state === "running";
+}
+
 async function resumeAfterBackground() {
   if (S.mode !== "live" || _resumeBusy) return;
   _resumeBusy = true;
@@ -409,24 +477,37 @@ async function resumeRecordingAfterBackground() {
   /* v1.8.9: 회전은 **마이크가 살아 있을 때만** 한다.
      백그라운드에서 트랙이 ended 되었는데 먼저 회전하면, 끝난 스트림 위에 새 recorder 를
      만들려다 실패하고 그대로 return 해 v1.7.0 자동 마이크 복구·rescue 가 건너뛰어진다
-     (클로드 검토 P1-2). 그래서 순서를 바꿨다: 마이크 확인 → (살아 있으면) 회전 → 이어 담기. */
+     (클로드 검토 P1-2). 그래서 순서를 바꿨다: 마이크 확인 → (살아 있으면) 회전 → 이어 담기.
+     v1.9.3: 대여가 살아 있어도 **스트림이 바뀌었는지**를 본다 — 허용 창에서 Allow 를 눌러
+     새 스트림을 받은 경우, 녹음기가 옛(죽은) 스트림을 물고 있으면 소리 없이 시간만 흐른다. */
   const rotateIfDue = async () => {
     try {
       if (R.state === "recording" && segmentDue(S.seg.startAt, Date.now(), segLimitSec())) await segRotate();
     } catch (e) { console.warn("resume rotate", e); }
   };
-  if (micStatus().live) {
-    try { await R.ctx?.resume?.(); } catch {}
-    // v1.8.9: state 만 보고 '살아 있다'로 넘기지 않는다 — 실제 레벨로 확인한다
-    R.verifyTap?.();
+  /* 복귀는 사용자가 앱을 다시 연 상황이다 — 오디오 세션 종류를 다시 잡아 준다(iOS 가 초기화하는 경우) */
+  try { if (navigator.audioSession) navigator.audioSession.type = "play-and-record"; } catch {}
+  const liveMic = micStatus().live;
+  if (liveMic) {
+    if (micStream() && micStream() !== R.stream) {
+      await syncRecorderStream("resume");          // 새 스트림으로 옮기며 지금 파일을 마감한다
+    } else {
+      repairAudio({ gesture: true });             // 굳은 컨텍스트면 새로 만들고 탭을 다시 붙인다
+      try { await R.ctx?.resume?.(); } catch {}
+      R.verifyTap?.();
+    }
     await rotateIfDue();
     renderAutoBar();
     return;
   }
   const r = await resumeMicAfterBackground();
   if (r.ok && micStatus().live) {
-    try { await R.ctx?.resume?.(); } catch {}
-    R.verifyTap?.();
+    if (micStream() && micStream() !== R.stream) await syncRecorderStream("resume-reopened");
+    else {
+      repairAudio({ gesture: true });
+      try { await R.ctx?.resume?.(); } catch {}
+      R.verifyTap?.();
+    }
     await rotateIfDue();
     renderAutoBar();
     return;
@@ -744,6 +825,8 @@ function wireRecorder() {
   /* v1.8.9: 탭(analyser)을 다시 붙여도 정확히 0 이면 스트림 자체가 무음이다 —
      마이크를 새로 열어 녹음을 이어 간다(예약 녹음이 1시간씩 무음으로 담기던 문제). */
   S.recorder.onSignalDead = () => { recoverMicStream("tap-zero").catch(() => {}); };
+  /* v1.9.3 — 녹음기가 물고 있는 스트림이 끝났다/끊겼다: 대여 스트림으로 옮기거나 다시 연다 */
+  S.recorder.onStreamLost = () => { syncRecorderStream("stream-lost").catch(() => {}); };
 }
 
 /* ── 30분 세그먼트 ─────────────────────────────────────────
@@ -779,13 +862,14 @@ async function segTick({ force = false } = {}) {
    예전에는 1초 틱·화면 복귀·마이크 복구가 각자 segRotate 를 불러, 같은 순간에 두 번씩
    회전하는 경합이 있었다(같은 분에 파일 두 개·0초짜리 파일 — 클로드·제미나이 검토 지적).
    진행 중인 회전이 있으면 그 promise 를 그대로 돌려준다. */
-async function segRotate() {
+async function segRotate({ stream = null } = {}) {
   if (S.seg.rotating) return S.seg.rotating;
   const startAt = S.seg.startAt;
   // rotate 는 스트림은 두고 MediaRecorder 만 바꾼다 — 그 사이 stop 이 들어오면
   //   stop 이 이 promise 를 기다렸다가 마무리한다(그래야 새 recorder 가 고아로 남지 않는다).
+  //   v1.9.3: stream 을 주면 한 번의 원자적 동작으로 그 스트림으로 갈아탄다(recorder.rotateTo).
   const task = (async () => {
-    const p = S.recorder.rotate();
+    const p = stream ? S.recorder.rotateTo(stream) : S.recorder.rotate();
     let out = null;
     try { out = await p; } catch (e) { console.warn("rotate failed", e); }
     if (!out || !out.blob?.size) return null;
@@ -1327,8 +1411,10 @@ function bindGlobal() {
     const R = S.recorder;
     if (!R || (R.state !== "recording" && R.state !== "paused")) return;
     try {
-      if (R.tapState !== "live") R.wakeFromGesture?.();
-      else R.tryResumeAudio?.();
+      if (R.tapState !== "live") {
+        repairAudio({ gesture: true });          // v1.9.3: 굳은 컨텍스트면 이 제스처에서 새로 만든다
+        R.wakeFromGesture?.();
+      } else R.tryResumeAudio?.();
     } catch {}
     if (R.signalDead) recoverMicStream("gesture", { gesture: true }).catch(() => {});
     renderAutoBar();
@@ -1479,7 +1565,23 @@ function bindGlobal() {
     renderFlipChip(); paintFlipReadout();
     // 마이크가 돌아오면 '들었다 다시 엎어야' 하던 막힘을 풀어 준다(v1.7)
     if (s.live && flip.blockUntilRelease && flip.pose === "down") flip.unblock();
+    /* v1.9.3 — 마이크가 새로 연결되면(권한 창의 Allow 포함) 녹음 중인 녹음기도 그 스트림으로 옮긴다.
+       예전에는 여기서 화면만 다시 그려서, 새 스트림은 대여에만 들어가고 녹음은 죽은 스트림에 남았다. */
+    if (s.live && (S.recorder.state === "recording" || S.recorder.state === "paused")) {
+      if (micStream() !== S.recorder.stream) syncRecorderStream("mic-change").catch(() => {});
+    }
+    if (s.live) micLog(`마이크 연결됨 · ${s.label || ""}`);
   });
+  /* v1.9.3 — 4초마다 '녹음기 스트림·오디오 컨텍스트'가 살아 있는지 조용히 점검한다.
+     화면이 보일 때만 돌고, 할 일이 없으면 아무 것도 하지 않는다. */
+  setInterval(() => {
+    if (S.mode !== "live" || document.visibilityState !== "visible") return;
+    const R = S.recorder;
+    if (R.state !== "recording") return;
+    if (micStatus().live && micStream() && micStream() !== R.stream) { syncRecorderStream("watch").catch(() => {}); return; }
+    if (R.tapState === "dead") { recoverMicStream("watch").catch(() => {}); return; }   // 진짜 막힘 — 승격해서 복구
+    if (R.tapState !== "live") repairAudio();
+  }, 4000);
 /* 엎어 대기 중 마이크가 조용해지면 다시 잡는다. 녹음 중이거나 화면이 가려져 있으면 건드리지 않는다. */
   setInterval(() => {
     if (S.mode !== "live" || !faceDownPref()) return;
@@ -4257,6 +4359,7 @@ function renderAutoBar() {
       ready: S.recorder.speechReady,
       tapState: S.recorder.tapState,
       signalDead: S.recorder.signalDead,
+      ctxRunning: !S.recorder.ctx || S.recorder.ctx.state === "running",
       speechSec: S.recorder.speechSec || 0,
       speechFromSec: S.recorder.speechFromSec || 0,
       elapsedSec: el,
@@ -4330,8 +4433,14 @@ async function startAutoRecording(day) {
    실패할수록 간격을 늘리고(2→5->15분), 제스처에서는 바로 시도한다. */
 let _micRecoverBusy = false;
 let _micRecoverAt = 0;
-let _micRecoverGap = 2 * 60 * 1000;
+let _micRecoverGap = 30 * 1000;
 const MIC_RECOVER_MAX_GAP = 15 * 60 * 1000;
+/* 실기 진단 — 설정의 '버전' 글씨 5번(미리듣기 진단)을 켜 둔 때만 토스트로 보인다.
+   아이폰에서 복귀 뒤 마이크가 안 살아나면 이 줄들이 원인을 가른다. */
+function micLog(msg) {
+  try { console.info("[mic]", msg); } catch {}
+  if (_vpDebug) toast(String(msg), 3000);
+}
 function stopTracks(stream) { try { stream?.getTracks?.().forEach((x) => x.stop()); } catch {} }
 async function recoverMicStream(reason = "", { gesture = false } = {}) {
   if (S.mode !== "live" || _micRecoverBusy) return false;
@@ -4342,6 +4451,42 @@ async function recoverMicStream(reason = "", { gesture = false } = {}) {
   _micRecoverBusy = true;
   try {
     if (S.seg.rotating) { try { await S.seg.rotating; } catch {} }
+    const R = S.recorder;
+    /* v1.9.3 (클로드 검토) — 판정을 둘로 나눈다: ‘마이크가 죽었다’와 ‘측정이 죽었다’.
+       ① 컨텍스트가 running 이 아니면 마이크를 건드리지 않고 컨텍스트만 살린다. */
+    if (R.ctx && R.ctx.state !== "running" && repairAudio({ gesture })) {
+      R.verifyTap?.();
+      micLog(`오디오 재시작 · ctx=${R.ctx?.state}`);
+      toast("녹음 측정을 다시 연결했습니다", 2400);
+      renderAutoBar();
+      return true;
+    }
+    /* ② 대여가 살아 있으면 그 스트림을 그대로 쓴다(권한 창 재노출·기존 트랙 끊김 방지).
+       예전에는 항상 getUserMedia 를 다시 불렀는데, 방금 허용한 스트림을 버리는 셈이었다. */
+    const lease = micStatus().live ? micStream() : null;
+    if (lease && lease !== S.recorder.stream) {
+      const old = S.recorder.stream;
+      await segRotate({ stream: lease });
+      if (old && old !== lease) stopTracks(old);
+      try { S.recorder.verifyTap(); } catch {}
+      _micRecoverGap = 2 * 60 * 1000;
+      micLog(`스트림 교체(대여) · ${reason}`);
+      toast("마이크를 다시 연결했습니다 · 녹음을 이어 갑니다", 3200);
+      renderAutoBar();
+      if (S.res.on) renderResBar();
+      console.info("mic stream adopted", reason);
+      return true;
+    }
+    /* ③ 같은 스트림이 살아 있는데도 0 이면, 마이크를 다시 열기 전에 컨텍스트를 새로 만든다
+       (running 이지만 당기지 않는 그래프·샘플레이트 불일치). */
+    if (lease && repairAudio({ gesture, force: true })) {
+      R.verifyTap?.();
+      _micRecoverGap = 2 * 60 * 1000;
+      micLog(`오디오 컨텍스트 재생성 · ${reason}`);
+      toast("녹음 측정을 다시 연결했습니다", 2400);
+      renderAutoBar();
+      return true;
+    }
     const r = await reopenMic();
     if (!r?.ok || !r.stream) {
       _micRecoverGap = Math.min(MIC_RECOVER_MAX_GAP, _micRecoverGap * 2);
@@ -4352,10 +4497,11 @@ async function recoverMicStream(reason = "", { gesture = false } = {}) {
       stopTracks(r.stream);
       return false;
     }
-    S.recorder.adoptStream(r.stream);                             // 새 스트림으로 교체
-    await segRotate();                                            // 옛 파일 마감 + 새 스트림으로 새 파일
+    const prevStream = S.recorder.stream;
+    await segRotate({ stream: r.stream });                        // 새 스트림으로 교체 + 옛 파일 마감
     const prev = r.old || null;
     if (prev && prev !== r.stream) stopTracks(prev);               // 이제야 옛 트랙 정리
+    if (prevStream && prevStream !== r.stream && prevStream !== prev) stopTracks(prevStream);
     try { S.recorder.verifyTap(); } catch {}
     _micRecoverGap = 2 * 60 * 1000;                                // 성공하면 간격 초기화
     toast("마이크를 다시 연결했습니다 · 녹음을 이어 갑니다", 3200);

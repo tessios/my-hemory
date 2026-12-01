@@ -136,7 +136,10 @@ const clock = (sec) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
-export function speechLabel({ ready = false, tapState = "live", signalDead = false, speechSec = 0, speechFromSec = 0, elapsedSec = 0 } = {}) {
+export function speechLabel({ ready = false, tapState = "live", signalDead = false, speechSec = 0, speechFromSec = 0, elapsedSec = 0, ctxRunning = true } = {}) {
+  /* v1.9.3 — 원인이 '스마트폰이 컨텍스트를 굳혔다'라면 '마이크 신호 없음'이 아니라
+     '확인 중 · 화면을 탭하세요'로 적는다(마이크는 버리지 않고 탭에서 살릴 수 있다). */
+  if (signalDead && !ctxRunning) return "말한 구간 확인 중 · 화면을 탭하세요";
   if (signalDead) return "말한 구간 — · 마이크 신호 없음";
   if (tapState === "interrupted") return "말한 구간 — · 마이크 중단됨(전화·Siri)";
   if (tapState === "dead" || tapState === "off") return "말한 구간 확인 중 · 화면을 탭하세요";

@@ -239,6 +239,6 @@ test("앱 — 같은 파일을 연달아 누를 때 다운로드가 겹치지 �
 
 /* ── ④ 버전 ─────────────────────────────────────────────── */
 test("버전 1.9.0 — version.json·config 가 일치", () => {
-  assert.equal(ver.version, "1.9.2");
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.2"/);
+  assert.equal(ver.version, "1.9.3");
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.3"/);
 });
