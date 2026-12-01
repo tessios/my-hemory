@@ -3,3 +3,11 @@ _shots/
 __pycache__/
 *.pyc
 .DS_Store
+
+# 실제 전사·실측 산출물 — 공개 저장소에 절대 올리지 않는다 (2026-12-01)
+raw/
+txt/
+list.txt
+unique_ids.json
+report.html
+appendix.md
