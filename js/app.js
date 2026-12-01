@@ -365,39 +365,88 @@ async function syncRecorderStream(reason = "") {
    제스처 안에서는 새 컨텍스트를 만들어 바로 깨우고, 밖에서는 일정 간격으로만 시도한다. */
 let _audioRepairAt = 0;
 let _audioRepairFails = 0;
+let _resumeTriedCtx = null;      // 제스처 없이 이 컨텍스트에 resume() 을 먼저 해 봤는가(v1.9.4)
+let _rebuildPendingUntil = 0;    // 방금 만든 컨텍스트의 판정 대기 — touchstart+pointerdown 중복 방지
+let _ctxBuilt = 0;               // 진단: 이번 실행에서 만든 컨텍스트 수
+const REBUILD_JUDGE_MS = 2500;   // 새 컨텍스트 판정 시점(시계 판정 1.5초 + 여유)
+const MAX_SILENT_REBUILDS = 2;   // 제스처 없는 재생성 상한 — '화면 복귀 1회당'
+
+/* v1.9.4 — 무음 1샘플 kick. 부르는 곳은 셋뿐: 제스처 안 / 새 컨텍스트 직후 / resume 이 풀린 직후.
+   (suspended 컨텍스트에서는 렌더가 안 돌아 소용이 없고, 200ms 틱마다 부르면 노드만 늘어난다) */
+function kickSilent(ctx) {
+  try {
+    if (!ctx || ctx.state !== "running") return;
+    const s = ctx.createBufferSource();
+    s.buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+    s.connect(ctx.destination);
+    s.onended = () => { try { s.disconnect(); } catch {} };
+    s.start(0);
+  } catch {}
+}
+
 function repairAudio({ gesture = false, force = false } = {}) {
   const R = S.recorder;
   if (!R || (R.state !== "recording" && R.state !== "paused")) return false;
   const now = Date.now();
   const cur = audioContextIfAny();
-  if (cur?.state === "running") {
+  /* v1.9.4 — state==='running' 만으로 '살아 있다'고 보지 않는다. iOS 는 복귀 뒤에
+     state 는 running 인데 currentTime 이 멈춘 컨텍스트를 남기고, 그 위의 analyser 는 계속 0 만
+     돌려준다. v1.9.3 은 이것을 성공으로 보고 rebuildTap 만 해서 34분 동안 아무 것도 못 고쳤다
+     (12/01 13:21 IMG_7477 — 탭해도 같은 분기로 빠져 살아나지 않았다).
+     판단 불가(undefined)는 정상으로 본다 — 복귀 직후의 낡은 기록으로 갈아엎지 않게. */
+  const clockOk = R.ctx === cur ? R.ctxClockOk?.() !== false : true;
+  if (cur?.state === "running" && clockOk) {
     _audioRepairFails = 0;
     if (R.ctx !== cur) R.retargetAudio?.();
     else if (R.tapState !== "live") R.rebuildTap?.();
     return true;
   }
   if (R.tapState === "live" && !force) return true;             // 아직 살아 있음 — 건드리지 않는다
-  if (!gesture && now - _audioRepairAt < 6000) return false;   // 배터리·컨텍스트 남용 방지
+  if (now < _rebuildPendingUntil) return false;                 // 방금 만든 컨텍스트를 판정하는 중
+  if (!gesture && now - _audioRepairAt < 6000) return false;    // 배터리·컨텍스트 남용 방지
   _audioRepairAt = now;
-  try { cur?.resume?.().catch(() => {}); } catch {}
-  /* v1.9.3 (클로드 검토): resume 이 조용히 실패하면 새 컨텍스트로 갈아탄다.
-     캡처가 살아 있는 동안에는 제스처 없이 만든 컨텍스트도 running 으로 시작할 수 있다.
-     그래도 안 살아나면(진짜 iOS) 두 번까지만 만들고, 그 뒤엔 탭을 기다린다(컨텍스트 남용 방지). */
-  const rebuild = force || gesture || _audioRepairFails < 2;
-  let next = cur;
-  if (rebuild) {
-    next = rebuildAudioContext() || cur;
-    if (next && next.state === "running") _audioRepairFails = 0;
-    else _audioRepairFails++;
+
+  /* v1.9.4 (클로드 검토): 상태가 suspended/interrupted 면 제스처 없이는 먼저 resume 만 시도한다.
+     그것도 안 풀렸을 때(다음 6초 회차) 새 컨텍스트를 만든다 — 매번 새로 만들면 노드·세션이 요동친다.
+     running 인데 시계가 멈춘 경우는 resume 으로 안 풀리므로 곧바로 재생성 대상이다. */
+  const frozen = cur?.state === "running";
+  if (!gesture && !force && cur && !frozen && _resumeTriedCtx !== cur) {
+    _resumeTriedCtx = cur;
+    try { cur.resume?.().then(() => kickSilent(cur)).catch(() => {}); } catch {}
+    return false;
   }
+  /* 상한: 제스처 없는 재생성은 '화면 복귀 1회당' MAX_SILENT_REBUILDS 번. 넘으면 resume 만 하고 탭을 기다린다. */
+  if (!(force || gesture || _audioRepairFails < MAX_SILENT_REBUILDS)) {
+    if (!frozen) { try { cur?.resume?.().then(() => kickSilent(cur)).catch(() => {}); } catch {} }
+    return false;
+  }
+  const next = rebuildAudioContext() || cur;
+  if (!next || next === cur) { if (!gesture) _audioRepairFails++; return false; }
+  _ctxBuilt++;
+  try { next.resume?.().catch(() => {}); } catch {}    // 제스처 안이면 같은 동기 구간에서 바로 running
+  kickSilent(next);                                    // 새 컨텍스트 직후 kick
+  if (R.ctx !== next) R.retargetAudio?.();             // 녹음기를 먼저 옮기고
+  try { if (cur && cur !== next && cur.state !== "closed") cur.close().catch(() => {}); } catch {}   // 그다음 옛 것(누수 방지)
   if (gesture) _audioRepairFails = 0;
-  if (next && R.ctx !== next) R.retargetAudio?.();
-  return next?.state === "running";
+  /* 새 컨텍스트는 iOS 에서 suspended 로 생겼다가 비동기로 running 이 된다 — 그 자리에서
+     판정하면 살아날 컨텍스트도 실패로 세어 상한을 태운다. 2.5초 뒤 시계까지 보고 판정한다. */
+  _rebuildPendingUntil = now + REBUILD_JUDGE_MS;
+  setTimeout(() => {
+    if (audioContextIfAny() !== next) return;          // 그 사이 또 바뀌었으면 판정하지 않는다
+    const ok = next.state === "running" && (R.ctx !== next || R.ctxClockOk?.() !== false);
+    if (ok) _audioRepairFails = 0;
+    else if (!gesture) _audioRepairFails++;
+  }, REBUILD_JUDGE_MS);
+  return true;      // '시도함' — 성공 여부는 위 판정과 녹음기 쪽 tapState 가 알려 준다
 }
 
 async function resumeAfterBackground() {
   if (S.mode !== "live" || _resumeBusy) return;
   _resumeBusy = true;
+  /* v1.9.4: 화면 복귀는 새 횟차다 — 컨텍스트 재생성 상한과 'resume 먼저' 기록을 다시 열어 준다.
+     예전에는 오전에 두 번 실패하면 그날 남은 시간에는 제스처 없이 다시 만들지 않았다. */
+  _audioRepairFails = 0;
+  _resumeTriedCtx = null;
   try {
     await waitForRescue();
     if (document.visibilityState === "hidden") return;
@@ -827,6 +876,20 @@ function wireRecorder() {
   S.recorder.onSignalDead = () => { recoverMicStream("tap-zero").catch(() => {}); };
   /* v1.9.3 — 녹음기가 물고 있는 스트림이 끝났다/끊겼다: 대여 스트림으로 옮기거나 다시 연다 */
   S.recorder.onStreamLost = () => { syncRecorderStream("stream-lost").catch(() => {}); };
+  /* v1.9.4 — 오디오 컨텍스트가 굳어 측정이 멈추면(34분 고착 사례) **컨텍스트만** 살린다.
+     마이크를 다시 열면(v1.9.3 이 막은 것) iOS 권한이 날아가 녹음까지 끊길 수 있다. */
+  S.recorder.onCtxStalled = () => {
+    if (document.visibilityState !== "visible") return;
+    repairAudio({ force: true });      // 컨텍스트만 다시 살린다(repairAudio 는 마이크를 건드리지 않는다)
+    renderAutoBar();                   // 문구를 '측정 멈춤'으로 바로 반영
+  };
+  /* v1.9.4 — 실기기 진단(읽기 전용): 맥 Safari 웹 인스펙터 콘솔에서 __hemoryDiag() 로
+     컨텍스트·측정 상태를 바로 본다(다음 재현 때 원인을 한 번에 가르기 위해서). */
+  window.__hemoryDiag = () => ({
+    ...(S.recorder?.diag?.() || {}),
+    fails: _audioRepairFails, ctxBuilt: _ctxBuilt, pending: Date.now() < _rebuildPendingUntil,
+    vis: document.visibilityState, mode: S.mode, auto: !!S.auto.on, segIndex: S.seg.index,
+  });
 }
 
 /* ── 30분 세그먼트 ─────────────────────────────────────────
@@ -879,7 +942,7 @@ async function segRotate({ stream = null } = {}) {
     S.seg.startAt = endAt;
     S.seg.speechTotal = (S.seg.speechTotal || 0) + (out.speechSec || 0);
     const label = segmentRangeLabel(startAt, endAt);
-    const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad });
+    const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad, coverage: out.speechCoverage ?? 1 });
     const title = `${label} 녹음${verdict.silent ? " · 무음" : ""}`;
     try {
       /* v1.8.9: 저장은 IndexedDB 큐까지 보장하고 업로드는 백그라운드로 — 화면 복귀 경로에서
@@ -903,7 +966,7 @@ async function segRotate({ stream = null } = {}) {
 
 /* 녹음 결과에 무음 판정을 붙여 저장 */
 async function saveRecordedOut(out, { title, type, startedAt, segment } = {}) {
-  const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad });
+  const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad, coverage: out.speechCoverage ?? 1 });
   const finalTitle = verdict.silent ? `${title} · 무음` : title;
   await saveRecordingFast({
     blob: out.blob, duration: out.duration, mime: out.mime, title: finalTitle,
@@ -1413,6 +1476,7 @@ function bindGlobal() {
     try {
       if (R.tapState !== "live") {
         repairAudio({ gesture: true });          // v1.9.3: 굳은 컨텍스트면 이 제스처에서 새로 만든다
+        kickSilent(audioContextIfAny());          // v1.9.4: 제스처 동기 구간 안의 kick
         R.wakeFromGesture?.();
       } else R.tryResumeAudio?.();
     } catch {}
@@ -2110,6 +2174,17 @@ function renderDayHeader() {
 }
 
 /* 블록 하단 정보 — 화자/전사 상태 */
+/* v1.9.4 — 15초 미만·문장 1개 째짧은 메모는 타임라인에서 한 줄 짜리 카드로 보여 준다.
+   12/01 화면: "11:03 4초 째음", "11:15 4초" 카드가 일반 카드만 한 높이를 차지해
+   앞뒤 엄무 기록을 밀어냈고, '화자 미확인 · 문장 1개' 줄은 째짧은 카드에서 의미가 없다.
+   (데이터는 그대로 — 보이는 방식만 줄인다. 전사·병합은 맥 파이프라인 몫.) */
+function shortMemo(rec) {
+  if (!rec || rec.status === "pending") return false;
+  const dur = Number(rec.duration_sec) || 0;
+  const segs = (rec.segments || []).length;
+  return dur > 0 && dur < 15 && segs <= 1;
+}
+
 function blockFoot(rec) {
   if (rec.status === "pending") return "전사 대기 · 맥이 처리하면 요약이 채워집니다";
   const line = speakerSummary(rec.speakers || [], rec.segments || []);
@@ -2146,6 +2221,7 @@ function renderDay() {
     id: r.id,
     startMin: minutesOf(r.started_at),
     durationSec: r.duration_sec || 0,
+    compact: shortMemo(r),
   })));
   const byId = new Map(recs.map((r) => [r.id, r]));
 
@@ -2172,9 +2248,9 @@ function renderDay() {
 
   const blocks = flow.blocks.map((b) => {
     const r = byId.get(b.id);
-    const short = b.height < 128;
+    const short = b.height < 128 || !!b.compact;
     const picked = S.sel.ids.has(r.id);
-    return `<button class="blk ${r.status === "pending" ? "pending" : ""} ${picked ? "on" : ""}" data-id="${esc(r.id)}" data-short="${short ? 1 : 0}" style="top:${b.top}px;height:${b.height}px">
+    return `<button class="blk ${r.status === "pending" ? "pending" : ""} ${picked ? "on" : ""}" data-id="${esc(r.id)}" data-short="${short ? 1 : 0}" data-compact="${b.compact ? 1 : 0}" style="top:${b.top}px;height:${b.height}px">
       <span class="blk-range">${esc(blockRangeLabel(r.started_at, r.duration_sec))}</span>
       <span class="blk-wm">${CATEGORY_WORD[r.type] || "ETC"}</span>
       <span class="blk-title">${esc(r.title || "제목 없는 기록")}</span>
@@ -3969,6 +4045,9 @@ function openRecorder({ autoStart = false } = {}) {
     } else if (R.vad || (vad && vadOK && !recording() && R.state === "idle")) {
       const t = recording() || R.state === "done" ? ` · 말한 구간 ${fmtClock(R.speechSec || 0)}` : "";
       bits.push(`<span class="rec-badge${recording() && R.speaking ? " on" : ""}">VAD${t}</span>`);
+    } else if (recording() && R.wantVad && (R.stalledSec || 0) >= 6) {
+      /* v1.9.4: 측정이 오래 멈춰 있으면(오디오 컨텍스트 굳음) 조용한 '확인 중' 대신 행동을 적는다 */
+      bits.push(`<span class="rec-badge">말한 구간 측정 멈춤 · 탭하면 재개</span>`);
     } else if (recording() && R.wantVad) {
       // v1.6.1: iOS 가 AudioContext 를 잠가 아직 못 재고 있음 — 0초로 단정하지 않는다
       bits.push(`<span class="rec-badge">말한 구간 확인 중</span>`);
@@ -4331,11 +4410,14 @@ function renderAutoBar() {
   const muted = !!slot && mutedAutoSlot(autoMute(), slot.id, now.getTime());
   const mode = S.mode === "live" ? (S.auto.on ? "rec" : muted ? "muted" : "") : "";
   if (!mode) {
+    document.body.classList.remove("autobar-on");
     if (bar.dataset.mode) { bar.hidden = true; bar.innerHTML = ""; delete bar.dataset.mode; bar.classList.remove("show"); }
     return;
   }
   bar.hidden = false;
   bar.classList.add("show");
+  /* v1.9.4 — 배너가 타임라인 마지막 카드를 가리지 않게 화면 아래 여백을 늘린다(app.css) */
+  document.body.classList.toggle("autobar-on", mode === "rec");
   if (bar.dataset.mode !== mode) {
     bar.dataset.mode = mode;
     bar.innerHTML = mode === "rec"
@@ -4362,6 +4444,7 @@ function renderAutoBar() {
       ctxRunning: !S.recorder.ctx || S.recorder.ctx.state === "running",
       speechSec: S.recorder.speechSec || 0,
       speechFromSec: S.recorder.speechFromSec || 0,
+      stalledSec: S.recorder.stalledSec || 0,
       elapsedSec: el,
     });
     const speech = S.recorder.speechSec || 0;

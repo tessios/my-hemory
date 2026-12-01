@@ -184,6 +184,13 @@ input,textarea{font:inherit;color:inherit}
 .blk[data-short="1"] .blk-wm{display:none}
 .blk[data-short="1"] .blk-title{margin-top:5px;font-size:15.5px;-webkit-line-clamp:1}
 .blk[data-short="1"] .blk-foot{display:none}
+/* v1.9.4 — 15초 미만·1문장 째짧은 메모는 한 줄 짜리로: 4초 기록이 일반 카드 높이를 차지하지 않게 */
+.blk[data-compact="1"]{padding:8px 12px;border-radius:12px}
+.blk[data-compact="1"] .blk-range{font-size:10.5px}
+.blk[data-compact="1"] .blk-title{margin-top:3px;font-size:15px}
+
+/* v1.9.4 — 예약 배너(고정, bottom 76px)가 타임라인 마지막 카드를 가리지 않도록 여백을 늘린다 */
+body.autobar-on .screen{padding-bottom:calc(166px + var(--sb))}
 .blk.pending{background:linear-gradient(155deg,rgba(255,255,255,.04),rgba(18,21,22,.95));border-style:dashed;border-color:var(--line-2)}
 .blk.pending .blk-range{color:var(--muted)}
 .blk.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc),0 10px 26px rgba(0,0,0,.35)}

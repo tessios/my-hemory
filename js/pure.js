@@ -83,12 +83,14 @@ export function audioMimeFor(name = "", contentType = "") {
 /* 녹음이 사실상 무음이었는지 판정
    maxRms 가 null 이면 '레벨을 재지 못했다'는 뜻(AudioContext 가 잠들어 있음)이라
    무음이라고 단정하지 않는다 — 멀쩡한 녹음에 '무음' 딱지를 붙이지 않기 위해서다. */
-export function silentVerdict({ maxRms = 0, durationSec = 0, speechSec = null, vad = false } = {}) {
+export function silentVerdict({ maxRms = 0, durationSec = 0, speechSec = null, vad = false, coverage = 1 } = {}) {
   const dur = Number(durationSec) || 0;
   if (dur < 1) return { silent: true, reason: "too_short" };
   if (maxRms == null) return { silent: false, reason: "unknown" };
   const peak = Number(maxRms) || 0;
-  if (vad && speechSec != null) {
+  /* v1.9.4: 측정이 반품만 살아 있던 구간의 speechSec 로 '무음'을 단정하지 않는다.
+     (오디오 컨텍스가 굳은 채 녹음된 구간이 정상 녹음인데도 '무음'으로 표시되던 문제) */
+  if (vad && speechSec != null && Number(coverage) >= 0.5) {
     if (Number(speechSec) < Math.max(0.6, dur * 0.01)) return { silent: true, reason: "no_speech" };
     return { silent: false, reason: "ok" };
   }
@@ -100,7 +102,7 @@ export function silentVerdict({ maxRms = 0, durationSec = 0, speechSec = null, v
    기록을 실제 시작 시각 순서로 놓고, 길이에 비례하는 높이를 준다.
    기록 사이의 빈 시간은 압축해(시간 눈금은 그 안에 비례 배치) 하루가 한 화면 흐름에 담기게 한다.
    반환: { height, blocks:[{id,top,height,startMin,endMin}], gaps:[{top,height,minutes}], ticks:[{min,top}] } */
-export const FLOW = { minHeight: 132, pxPerMin: 1.5, gapMin: 8, gapPx: 18, gapMax: 96, lead: 26, tail: 34 };
+export const FLOW = { minHeight: 132, pxPerMin: 1.5, gapMin: 8, gapPx: 18, gapMax: 96, lead: 26, tail: 34, compactHeight: 70 };
 
 export function minutesOf(iso) {
   const d = new Date(iso);
@@ -139,7 +141,7 @@ export function timelineFlow(items = [], opts = {}) {
       const rawEnd = Number.isFinite(it.endMin)
         ? it.endMin
         : startMin + Math.round(Number(it.durationSec || 0) / 60);
-      return { id: it.id, startMin, endMin: Math.max((startMin ?? 0) + 1, rawEnd || (startMin ?? 0) + 1) };
+      return { id: it.id, startMin, endMin: Math.max((startMin ?? 0) + 1, rawEnd || (startMin ?? 0) + 1), compact: !!it.compact };
     })
     .filter((it) => it.startMin != null && Number.isFinite(it.startMin))
     .sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
@@ -180,7 +182,11 @@ export function timelineFlow(items = [], opts = {}) {
       gaps.push({ top, height: gapH, minutes: gapMin });
       y += gapH;
     }
-    const h = Math.max(o.minHeight, Math.round((it.endMin - it.startMin) * o.pxPerMin));
+    /* v1.9.4: 15초 미만·1문장 째짧은 메모는 카드 최소 높이(132px) 대신 한 줄 짜리로 —
+       4초 째리 카드가 타임라인을 다 채우면 앞뒤 엄무 기록이 밀려난다(12/01 IMG_7477). */
+    const h = it.compact
+      ? Math.max(o.compactHeight, Math.round((it.endMin - it.startMin) * o.pxPerMin))
+      : Math.max(o.minHeight, Math.round((it.endMin - it.startMin) * o.pxPerMin));
     blocks.push({ ...it, top: y, height: h });
     y += h;
     prev = it;

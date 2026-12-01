@@ -30,6 +30,18 @@ const TAP_MAX_RETRY_MS = 120000;
 const STREAM_LOST_MS = 1500;
 const STREAM_LOST_GAP_MS = 8000;
 
+/* v1.9.4 — 오디오 컨텍스트가 굳은 채로 남는 '측정 멈춤'을 다루는 시간값.
+   iOS 는 복귀 뒤 **state==='running' 인데 currentTime 이 멈춘** 컨텍스트를 남기고, 그 위의
+   analyser 는 정확히 0 만 돌려준다. v1.9.3 까지는 이때 tapState 가 'checking' 에 머물러
+   화면이 '말한 구간 확인 중' 으로 굳었고(12/01 13:21 IMG_7477 — 34분 고착), 마이크는 살아
+   있는데도 앱의 복구(repairAudio)가 state 만 보고 성공으로 판정해 컨텍스트를 새로 만들지
+   못했다. 그래서 (a) 굳은 시간을 **벽시계**로 재고 (b) 일정 시간이 지나면 화면에 '측정 멈춤'을
+   적고(stalledSec) (c) 앱에 컨텍스트 복구만 요청한다(onCtxStalled — 마이크는 절대 건드리지
+   않는다. 제스처 없는 마이크 재오픈은 v1.9.3 이 막은 것이다). */
+const STALL_LABEL_MS = 6000;         // 이만큼 이어지면 '측정 멈춤 · 탭하면 재개' 로 적는다
+const STALL_REPORT_MS = 8000;        // 앱(repairAudio)에 컨텍스트 복구를 요청하는 시점
+const STALL_REPORT_GAP_MS = 30000;   // 요청 최소 간격(컨텍스트 남용·배터리 방지)
+
 const mic = { stream: null, state: "idle", boundTrack: null, listeners: new Set(), backgrounded: false, reopening: null, opening: null, epoch: 0 };
 
 /* 이 사이트에서 마이크를 한 번이라도 연 적이 있는가 — 안내 문구 선택에만 쓴다(권한 판정 아님). */
@@ -450,6 +462,16 @@ export class Recorder {
     this.onStreamLost = null;      // ({reason}) => void
     this._streamDeadMs = 0;
     this._streamLostAt = 0;
+    /* v1.9.4: 측정(오디오 탭)이 멈춰 있는 시간 — 틱 횟수가 아니라 벽시계로 잰다.
+       백그라운드에서 타이머가 밀리면 '+200ms × 틱' 은 실제 시간과 어긋난다. */
+    this._ctMovedAt = Date.now();   // currentTime 이 마지막으로 움직인 시각
+    this._stallSince = 0;           // 굳기 시작한 시각 (0 = 정상)
+    this._stallLabeled = false;     // '측정 멈춤' 문구를 올렸는가
+    this._stallReportAt = 0;        // 앱에 복구를 마지막으로 요청한 시각
+    this.onCtxStalled = null;       // ({ ms, state, clockFrozen }) => void — 컨텍스트만 다룬다
+    this._measuredMs = 0;           // 이번 구간에서 측정이 살아 있던 시간(커버리지 계산용)
+    this._lastLvlAt = 0;
+    this._signalSeen = false;       // 0 이 아닌 샘플을 한 번이라도 봤는가(무음 오판 방지)
   }
 
   static get supported() {
@@ -537,6 +559,7 @@ export class Recorder {
           if (av > peak) peak = av;
           sum += v * v;
         }
+        if (!zero) this._signalSeen = true;
         return { rms: Math.sqrt(sum / n), zero, peak, float: true };
       }
     } catch {}
@@ -554,6 +577,7 @@ export class Recorder {
       if (av > peak) peak = av;
       sum += v * v;
     }
+    if (!zero) this._signalSeen = true;
     return { rms: Math.sqrt(sum / n), zero, peak, float: false };
   }
 
@@ -627,6 +651,8 @@ export class Recorder {
   _markTapLive() {
     this._tapZeroMs = 0;
     this._tapFails = 0;
+    this._stallSince = 0;               // v1.9.4: 굳음 표시도 함께 지운다
+    this._stallLabeled = false;
     this._tapBackoff = TAP_RETRY_MS;
     this._tapRetryAt = 0;
     if (this.signalDead) { this.signalDead = false; this._deadNotifyAt = 0; }
@@ -643,8 +669,12 @@ export class Recorder {
     const now = Date.now();
     if (now - this._tapRetryAt < (this._tapBackoff || TAP_RETRY_MS)) return false;
     this._tapRetryAt = now;
-    try { this.ctx?.resume?.().catch(() => {}); } catch {}
-    this._kickCtx();
+    /* v1.9.4: suspended 에서는 렌더가 안 돌아 kick 이 소용없다 → resume 이 풀린 뒤에만 찬다.
+       (매 재시도마다 buffer source 를 만들면 노드만 늘린다) */
+    try {
+      const c = this.ctx;
+      c?.resume?.().then(() => { if (c === this.ctx && c.state === "running") this._kickCtx(); }).catch(() => {});
+    } catch {}
     this._buildTap();
     return true;
   }
@@ -696,6 +726,46 @@ export class Recorder {
     this._reviveCheckAt = Date.now() + TAP_CHECK_MS;
     this._notify();
     return true;
+  }
+
+  /** v1.9.4 — 컨텍스트의 시계가 실제로 흐르는가.
+      state==='running' 만으로 '살아 있다'고 보면, iOS 가 복귀 뒤 남기는 '시계 멈춤' 컨텍스트를
+      영원히 살아 있는 것으로 취급해 아무 것도 고치지 못한다(IMG_7477 34분 고착의 원인).
+      판단할 수 없을 때(녹음 중이 아님·틱이 1초 넘게 안 돌아 기록이 낡음)는 undefined — 복귀 직후의
+      낡은 기록으로 멀쩡한 컨텍스트를 갈아엎지 않게 한다. */
+  ctxClockOk() {
+    if (this.state !== "recording" || !this.ctx) return undefined;
+    if (!this._lastLvlAt || Date.now() - this._lastLvlAt > 1000) return undefined;
+    if (this.ctx.state !== "running") return false;
+    return Date.now() - (this._ctMovedAt || 0) < 1500;
+  }
+
+  /** 측정이 멈춰 있는 시간(초). 0 이면 정상 — 화면 문구가 조용한 '확인 중' 에 굳지 않게 쓴다. */
+  get stalledSec() {
+    if (!this._stallSince) return 0;
+    if (this.tapState !== "checking" && this.tapState !== "live") return 0;
+    return Math.max(0, Math.floor((Date.now() - this._stallSince) / 1000));
+  }
+
+  /** v1.9.4 — 실기기 진단(읽기 전용). 맥 Safari 웹 인스펙터에서 __hemoryDiag() 로 본다. */
+  diag() {
+    return {
+      state: this.state, ctx: this.ctx?.state ?? "none", clockStallMs: Math.round(this._clockStallMs || 0),
+      clockOk: this.ctxClockOk(), tapState: this.tapState, wantVad: this.wantVad, vad: this.vad,
+      ctxRunning: this.ctxRunning, signalDead: this.signalDead, stalledSec: this.stalledSec,
+      measuredSec: Math.round((this._measuredMs || 0) / 1000), sameCtx: this.ctx === this._ctOwner,
+      watch: !!this._ctxWatch,
+    };
+  }
+
+  /* 이번 구간에서 측정이 실제로 살아 있던 시간의 비율(v1.9.4).
+     측정이 반쯤 죽은 구간의 speechSec 를 그대로 저장하면 '말한 시간 0' 이라는 단정이 되어
+     전사·타임라인 판정이 틀어진다 → 90% 미만이면 null(모름)으로 보낸다. */
+  _coverage(duration) {
+    const dur = Math.max(0, Number(duration) || 0);
+    const measuredSec = Math.min(dur, (this._measuredMs || 0) / 1000);
+    const coverage = dur > 0 ? Math.max(0, Math.min(1, measuredSec / dur)) : 0;
+    return { measuredSec, coverage, ok: dur > 0 && coverage >= 0.9 };
   }
 
   /** 그래프용 레벨(0..1) — dB 매핑(−60dB→0, −15dB→1). sqrt 스케일은 말소리가 늘 꼭대기에 붙었다. */
@@ -892,10 +962,14 @@ export class Recorder {
     if (this.state !== "recording") return;
     const now = Date.now();
 
-    /* 렌더 시계: state 가 running 이어도 currentTime 이 멈추면 그래프가 안 도는 것이다. */
+    /* 렌더 시계: state 가 running 이어도 currentTime 이 멈추면 그래프가 안 도는 것이다.
+       v1.9.4: 틱 횟수(+200) 대신 벽시계로 잰다 — 백그라운드에서 타이머가 밀리면 어긋난다. */
     const ct = this.ctx?.currentTime ?? 0;
-    if (ct > (this._lastCt ?? -1) + 1e-9) { this._lastCt = ct; this._clockStallMs = 0; }
-    else this._clockStallMs = (this._clockStallMs || 0) + 200;
+    /* 컨텍스트가 바뀌면 기준을 다시 잡는다 — 새 컨텍스트의 currentTime 은 0 부터 다시 세므로
+       옛 _lastCt 를 그대로 두면 새 컨텍스트가 한동안 '멈춤'으로 오판된다(클로드 지적). */
+    if (this.ctx !== this._ctOwner) { this._ctOwner = this.ctx; this._lastCt = -1; this._ctMovedAt = now; }
+    if (ct > (this._lastCt ?? -1) + 1e-9) { this._lastCt = ct; this._ctMovedAt = now; }
+    this._clockStallMs = Math.max(0, now - (this._ctMovedAt || now));
 
     const m = this._measure();
     const track = this._streamTrack();
@@ -930,8 +1004,31 @@ export class Recorder {
     if (ctxStalled) {
       this.ctxRunning = false;
       this.vad = false;
-      if (this.tapState !== "checking") { this.tapState = "checking"; this._reviveCheckAt = now + TAP_CHECK_MS; this._notify(); }
+      /* v1.9.4 — v1.9.3 은 여기서 그냥 return 해 tapState 를 'checking' 에 가두었다. 그래서
+         마이크는 살아 있는데도 화면이 '말한 구간 확인 중' 으로 굳고(IMG_7477 34분), 아무 것도
+         복구하지 못했다. 마이크는 건드리지 않는다 — '죽음(dead)' 으로 승격하면 워치독이
+         제스처 없이 마이크를 다시 열어(v1.9.3 이 막은 것) 권한·녹음까지 위험해진다. */
+      if (!this._stallSince) { this._stallSince = now; this._stallLabeled = false; }
+      if (this.tapState !== "checking") { this.tapState = "checking"; this._notify(); }
+      const st = now - this._stallSince;
+      if (st >= STALL_LABEL_MS && !this._stallLabeled) { this._stallLabeled = true; this._notify(); }
+      if (st >= STALL_REPORT_MS && now - (this._stallReportAt || 0) >= STALL_REPORT_GAP_MS) {
+        this._stallReportAt = now;
+        try { this.onCtxStalled?.({ ms: st, state: this.ctx?.state || "none", clockFrozen: (this._clockStallMs || 0) >= 2000 }); } catch {}
+      }
+      this._startCtxWatch();     // 감시가 꺼져 있었으면 다시 켠다(예전엔 한 번 시도하고 껐다)
       return;
+    }
+    /* v1.9.4: 굳었다가 풀린 **첫 틱**은 렌더 퀀텀을 기다린다. 안 그러면 아직 0 인 버퍼를
+       '죽음' 으로 판정해 tapFails·백오프·마이크 재오픈까지 번진다(클로드 검토 12/01). */
+    if (this._stallSince) {
+      this._tapZeroMs = 0;
+      this._tapFails = 0;
+      this._tapBackoff = TAP_RETRY_MS;
+      this._reviveCheckAt = now + TAP_CHECK_MS;
+      if (this.tapState !== "live") { this.tapState = "checking"; this._notify(); }
+      /* _stallSince 는 실제로 live 가 된 순간(_markTapLive)에만 지운다 — 재판정 1.2초 동안
+         문구가 '측정 멈춤'과 '확인 중' 사이에서 깜박이지 않게. */
     }
 
     if (this.tapState === "checking") {
@@ -966,6 +1063,15 @@ export class Recorder {
         this._notify();
       }
     }
+
+    /* v1.9.4 — 탭이 살아 있는데 계수만 꺼졌으면(전이 없이) 여기서 복구한다.
+       예전에는 _markTapLive 전이에서만 vad 가 돌아와, live 인데 speechReady 가 false 인
+       상태가 남으면 영원히 숫자가 안 쌓였다. */
+    if (this.tapState === "live" && this.wantVad && !this.vad) this._onCtxRunning({ keep: true });
+    /* 측정이 실제로 살아 있던 시간을 누적한다(커버리지 — 틱이 밀려도 부풀지 않게 1초 상한). */
+    const dtLvl = this._lastLvlAt ? Math.min(1000, Math.max(0, now - this._lastLvlAt)) : 0;
+    if (this.speechReady) this._measuredMs += dtLvl;
+    this._lastLvlAt = now;
 
     const rms = m.rms || 0;
     this.maxRms = Math.max(this.maxRms ?? 0, rms);
@@ -1015,6 +1121,12 @@ export class Recorder {
     this._tapZeroMs = 0;
     this._lastCt = -1;
     this._clockStallMs = 0;
+    this._ctMovedAt = Date.now();     // v1.9.4: 시계 기준점·굳음 표시·커버리지를 새로 센다
+    this._stallSince = 0;
+    this._stallLabeled = false;
+    this._measuredMs = 0;
+    this._lastLvlAt = 0;
+    this._signalSeen = false;
     this._buildTap();
     // v1.6.1: 예약·엎기처럼 사용자 제스처 없이 시작하면 iOS 가 AudioContext 를
     //   suspend/'interrupted' 로 두어 레벨·VAD 가 0 이 된다(화면에 "말한 구간 00:00").
@@ -1123,8 +1235,11 @@ export class Recorder {
     if (this._ctxWatch) return;
     this._ctxWatch = setInterval(() => {
       if (this.state !== "recording" && this.state !== "paused") { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
-      if (this.ctxRunning && this.tapState === "live") { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
-      if (this.tryResumeAudio() || this._reopenTap("watch")) { clearInterval(this._ctxWatch); this._ctxWatch = null; }
+      /* v1.9.4: 해제 조건을 '시도했다'가 아니라 '시계가 살아 있고 탭이 live' 로 바꾼다.
+         예전에는 _reopenTap 이 backoff 만 지나면 true 를 돌려줘, 한 번 시도하고 감시가 꺼졌다. */
+      if (this.ctxClockOk() && this.tapState === "live") { clearInterval(this._ctxWatch); this._ctxWatch = null; return; }
+      this.tryResumeAudio();
+      this._reopenTap("watch");
     }, 2000);
   }
 
@@ -1213,6 +1328,7 @@ export class Recorder {
     if (this._ownCtx) { try { this.ctx?.close(); } catch {} }
     this.tapState = "off"; this.signalDead = false; this._tapZeroMs = 0; this._tapFails = 0;
     this._tapBackoff = 0; this._reviveCheckAt = 0; this._lastCt = -1; this._clockStallMs = 0;
+    this._stallSince = 0; this._stallLabeled = false; this._measuredMs = 0; this._lastLvlAt = 0;
     this._measuredOnce = false;
     this.rec = null; this.stream = null; this.analyser = null; this.ctx = null; this.gate = null; this.dest = null; this.src = null; this._sink = null; this.recStream = null;
   }
@@ -1246,9 +1362,13 @@ export class Recorder {
     if (!this.rec || this.state !== "recording" || !this.recStream) return null;
     const duration = (Date.now() - this.startedAt) / 1000;
     this.elapsed += duration;
+    /* v1.9.4: 측정이 90% 미만으로 살아 있던 구간은 speechSec 를 숫자로 단정하지 않는다. */
+    const cov = this._coverage(duration);
+    /* v1.9.4: 숫자는 그대로 보낸다(짧은 측정도 화면에 쓸 수 있다). 다만 커버리지를 함께
+       보내 앱이 '무음' 판정에 이 숫자를 쓰지 않게 한다(silentVerdict 의 coverage 문턱). */
     const speech = this.vad ? Math.min(this.speechSec, duration) : null;
     const from = this.vad ? (this.speechFromSec ?? 0) : null;
-    const maxRms = this.maxRms;
+    const maxRms = this._signalSeen ? this.maxRms : null;
     const silentAlerted = this._sigAlerted;
     const prev = this.rec;
     const prevTag = prev._hemoryTag || 1;
@@ -1267,6 +1387,8 @@ export class Recorder {
     this.chunks = [];
     this.speechSec = 0;
     this.speechFromSec = this.vad ? 0 : null;
+    this._measuredMs = 0;             // v1.9.4: 새 구간의 커버리지를 새로 센다
+    this._lastLvlAt = 0;
     this.maxRms = this.ctxRunning ? 0 : null;
     this.noSignalMs = 0;
     this._sigAlerted = false;
@@ -1282,11 +1404,12 @@ export class Recorder {
     this._tapZeroMs = 0;
     this._lastCt = -1;
     this._clockStallMs = 0;
+    this._ctMovedAt = Date.now();
     this._buildTap();          // 새 그래프 — 회전 직후 죽은 탭이 남지 않게
     this._tapRetryAt = 0;
     if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
     this._notify();
-    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag, speechCoverage: Number(cov.coverage.toFixed(2)), speechMeasuredSec: Math.round(cov.measuredSec) };
   }
 
   /** 얘기된 스트림으로 바꾸면서 지금까지의 파일을 마감한다(v1.9.3) — 한 번의 원자적 동작.
@@ -1298,9 +1421,12 @@ export class Recorder {
     if (!stream) return null;
     if (this.state !== "recording" || !this.rec || !this.recStream) { this.adoptStream(stream); return null; }
     const duration = (Date.now() - this.startedAt) / 1000;
+    const cov = this._coverage(duration);
+    /* v1.9.4: 숫자는 그대로 보낸다(짧은 측정도 화면에 쓸 수 있다). 다만 커버리지를 함께
+       보내 앱이 '무음' 판정에 이 숫자를 쓰지 않게 한다(silentVerdict 의 coverage 문턱). */
     const speech = this.vad ? Math.min(this.speechSec, duration) : null;
     const from = this.vad ? (this.speechFromSec ?? 0) : null;
-    const maxRms = this.maxRms;
+    const maxRms = this._signalSeen ? this.maxRms : null;
     const silentAlerted = this._sigAlerted;
     const prev = this.rec;
     const prevTag = prev._hemoryTag || 1;
@@ -1320,6 +1446,9 @@ export class Recorder {
     this.state = "recording";
     this.speechSec = 0;
     this.speechFromSec = this.vad ? 0 : null;
+    this._measuredMs = 0;             // v1.9.4: 새 구간의 커버리지를 새로 센다
+    this._lastLvlAt = 0;
+    this._signalSeen = false;
     this.maxRms = this.ctxRunning ? 0 : null;
     this.noSignalMs = 0;
     this._sigAlerted = false;
@@ -1351,13 +1480,16 @@ export class Recorder {
     this._buildTap();
     if (this.vad) { this._lastTick = Date.now(); this._setGate(true); }
     this._notify();
-    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag };
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, tag: prevTag, speechCoverage: Number(cov.coverage.toFixed(2)), speechMeasuredSec: Math.round(cov.measuredSec) };
   }
 
   async stop() {
     if (!this.rec) return null;
     if (this.state === "recording") this.elapsed += (Date.now() - this.startedAt) / 1000;
     const duration = this.elapsed;
+    const cov = this._coverage(duration);
+    /* v1.9.4: 숫자는 그대로 보낸다(짧은 측정도 화면에 쓸 수 있다). 다만 커버리지를 함께
+       보내 앱이 '무음' 판정에 이 숫자를 쓰지 않게 한다(silentVerdict 의 coverage 문턱). */
     const speech = this.vad ? Math.min(this.speechSec, duration) : null;
     const from = this.vad ? (this.speechFromSec ?? 0) : null;
     const rec = this.rec;
@@ -1380,12 +1512,12 @@ export class Recorder {
     try { rec.ondataavailable = null; } catch {}     // 늦게 오는 청크는 이미 만든 Blob 뒤에 붙이지 않는다
     const type = this.mime || "audio/mp4";
     const blob = new Blob(this.chunks, { type });
-    const maxRms = this.maxRms;
+    const maxRms = this._signalSeen ? this.maxRms : null;
     const silentAlerted = this._sigAlerted;
     this.state = "done";
     this._teardown();
     this._notify();
-    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, truncated, tag: recTag };
+    return { blob, duration, mime: type, vad: this.vad, speechSec: speech, speechFromSec: from, maxRms, silentAlerted, truncated, tag: recTag, speechCoverage: Number(cov.coverage.toFixed(2)), speechMeasuredSec: Math.round(cov.measuredSec) };
   }
 
   cancel() {

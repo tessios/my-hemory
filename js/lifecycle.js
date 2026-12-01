@@ -136,13 +136,20 @@ const clock = (sec) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
-export function speechLabel({ ready = false, tapState = "live", signalDead = false, speechSec = 0, speechFromSec = 0, elapsedSec = 0, ctxRunning = true } = {}) {
+/* v1.9.4: 측정이 이만큼(초) 멈춰 있으면 '측정 멈춤 · 탭하면 재개' 로 적는다 */
+export const STALL_LABEL_SEC = 6;
+
+export function speechLabel({ ready = false, tapState = "live", signalDead = false, speechSec = 0, speechFromSec = 0, elapsedSec = 0, ctxRunning = true, stalledSec = 0 } = {}) {
   /* v1.9.3 — 원인이 '스마트폰이 컨텍스트를 굳혔다'라면 '마이크 신호 없음'이 아니라
      '확인 중 · 화면을 탭하세요'로 적는다(마이크는 버리지 않고 탭에서 살릴 수 있다). */
   if (signalDead && !ctxRunning) return "말한 구간 확인 중 · 화면을 탭하세요";
   if (signalDead) return "말한 구간 — · 마이크 신호 없음";
   if (tapState === "interrupted") return "말한 구간 — · 마이크 중단됨(전화·Siri)";
   if (tapState === "dead" || tapState === "off") return "말한 구간 확인 중 · 화면을 탭하세요";
+  /* v1.9.4 — 측정이 오래 멈춰 있으면(오디오 컨텍스트가 굳은 채 안 풀림) 조용한 '확인 중' 대신
+     무엇을 하면 되는지 적는다. 이때도 녹음(원본 스트림)은 계속되고 있다.
+     12/01 13:21 IMG_7477: 34분 동안 이 문구만 떠 있어 사용자가 상태를 알 수 없었다. */
+  if (!ready && stalledSec >= STALL_LABEL_SEC) return "말한 구간 측정 멈춤 · 탭하면 재개";
   if (!ready) return "말한 구간 확인 중";
   const body = `말한 구간 ${clock(speechSec)}`;
   return (speechFromSec || 0) > 0 ? `${body} (측정 ${clock(speechFromSec)}부터)` : body;

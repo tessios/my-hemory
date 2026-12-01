@@ -19,12 +19,12 @@ const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 /* ── 버전 ─────────────────────────────────────────────────── */
 test("버전 1.9.2 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.3");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.3/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.3"/);
+  assert.equal(ver.version, "1.9.4");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.4/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.4"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.3/);
-  assert.match(html, /app\.css\?v=1\.9\.3/);
+  assert.match(html, /app\.js\?v=1\.9\.4/);
+  assert.match(html, /app\.css\?v=1\.9\.4/);
 });
 
 /* ── 구간 계산(previewWindow) ───────────────────────────────

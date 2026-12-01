@@ -21,12 +21,12 @@ const recSrc = readFileSync(join(root, "js", "record.js"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 test("버전 1.9.0 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.3");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.3/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.3"/);
+  assert.equal(ver.version, "1.9.4");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.4/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.4"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.3/);
-  assert.match(html, /app\.css\?v=1\.9\.3/);
+  assert.match(html, /app\.js\?v=1\.9\.4/);
+  assert.match(html, /app\.css\?v=1\.9\.4/);
 });
 
 /* ── ① 탭 판정(tapNext) — '정확히 0' 만 죽음으로 본다 ─────────────────
@@ -119,7 +119,8 @@ test("탭 복구 — 다시 붙인 직후에 동기로 재지 않고, 실패해�
   const body = recSrc.slice(i, i + 700);
   assert.doesNotMatch(body, /_rms\(\)|_measure\(\)/);
   const i2 = recSrc.indexOf("_levelTick() {");
-  const body2 = recSrc.slice(i2, i2 + 2600);
+  /* v1.9.4: ctxStalled 분기(stall 추적·재무장)가 늘어 창을 넓혔다 — 검사 의도는 그대로다 */
+  const body2 = recSrc.slice(i2, i2 + 4600);
   assert.match(body2, /tapState === "checking"/);
   assert.match(body2, /_reviveCheckAt/);
   assert.match(recSrc, /wakeFromGesture\(\)/);
