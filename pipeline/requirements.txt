@@ -1,5 +1,7 @@
 # 전사(로컬, 무료) — Apple Silicon CPU int8 기준 medium 모델 권장
 faster-whisper>=1.0.3
+# (선택·Apple Silicon 가속, v1.9.5) pip install mlx-whisper — medium 45초 14.4s → 8.2s (M1 8GB 실측)
+# mlx-whisper>=0.4.3
 
 # macOS 프레임워크 파이썬은 루트 인증서가 없어 Google API 호출이 SSL 오류 → certifi 번들 사용
 certifi>=2024.2.2

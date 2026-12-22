@@ -13,8 +13,12 @@
   "asr": {
     "engine": "auto",
     "whisper_model": "medium",
+    "whisper_backend": "auto",
+    "mlx_model": "",
     "whisper_device": "cpu",
     "whisper_compute": "int8",
+    "whisper_cpu_threads": 0,
+    "whisper_beam_size": 5,
     "language": "ko",
     "_comment_vad": "침묵 구간 건너뛰기(기본 켜짐). min_silence_ms 를 키우면 더 긴 침묵만 건너뜁니다.",
     "vad": {

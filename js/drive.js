@@ -447,6 +447,9 @@ export const drive = {
     const files = [];
     for (const f of folders) {
       if (f.name === CONFIG.trashFolder) continue;
+      /* _state 는 voiceprints·status 같은 파이프라인 상태 파일만 든다. 전사 기록(JSON)으로
+         오인해 타임라인에 '전사 대기' 가짜 카드가 생기지 않게 제외한다(v1.9.5). */
+      if (f.name === (CONFIG.stateFolder || "_state")) continue;
       let pageToken = null;
       do {
         const j = await this.children(f.id, { pageToken });
@@ -467,6 +470,24 @@ export const drive = {
     });
     if (!res.ok) throw new Error("파일을 읽지 못했습니다 (" + res.status + ")");
     return res.text();
+  },
+
+  /* _state 폴더의 경량 상태 JSON 읽기 (v1.9.5 — voiceprint_status.json).
+     폴더가 없거나 파일이 없으면 null. 새 폴더를 만들지는 않는다. */
+  async stateText(name) {
+    if (!name) return null;
+    const root = await this.ensureRoot();
+    const st = await this._findFolder(CONFIG.stateFolder || "_state", root);
+    if (!st) return null;
+    const f = await this.findByName(name, st.id);
+    if (!f) return null;
+    return this.getText(f.id);
+  },
+
+  /* Drive 폴더 웹 바로가기 — 설정의 단축어 가이드에서 인박스 폴더를 바로 연다 */
+  async inboxUrl() {
+    const id = await this.inbox();
+    return id ? `https://drive.google.com/drive/folders/${id}` : "";
   },
 
   /* 같은 이름 파일이 이미 있는지 (v1.8)

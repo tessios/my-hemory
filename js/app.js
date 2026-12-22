@@ -17,8 +17,9 @@ import {
   setSegmentSpeaker, segmentNameOf, spanNameOf, setSegmentSpan, autoNameOf,
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
   representativeSegments, speakerAssignmentsOf, previewWindow, previewRateFor,
+  voiceStatusView, voiceNeedText, voiceProgressText,
 } from "./pure.js";
-import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel } from "./lifecycle.js";
+import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel, faceChipStatus } from "./lifecycle.js";
 import {
   $, $$, esc, fmtClock, fmtDuration, fmtDay, fmtTime, dayKey, fmtMoment,
   toast, haptic, debounce, uid, stamp, localSettings, saveSettings,
@@ -51,6 +52,7 @@ const S = {
   recSheet: null,                              // 열려 있는 녹음 시트
   recStop: null,                               // 그 시트의 정지·저장 핸들러
   spkNames: {},                                // 화자 이름 표 { 기록 base: { 라벨: 이름 } } (v1.8)
+  voice: { status: null, fetchedAt: 0, sig: "" },   // 목소리 색인 표본 현황(경량 status, v1.9.5)
   lastSave: { durable: false, base: "" },      // 마지막 저장의 '기기 보관' 여부 — parts 정리 판단용
 };
 
@@ -155,7 +157,7 @@ function setFaceDown(on, { prewarm = false } = {}) {
   saveSettings({ faceDown: !!on });
   flip.setArmed(!!on);
   if (on) {
-    if (prewarm) { prewarmMic(); unlockAudio(); ensureMicStandby(); }
+    if (prewarm) { unlockAudio(); ensureMicStandby({ gesture: true }).catch?.(() => {}); }
     flip.ensure();                 // 감시가 꺼져 있었으면 다시 건다(v1.5.1)
   } else {
     flip.disable();
@@ -204,7 +206,7 @@ function restoreFaceDown() {
    한 번 허용한 마이크는 뒤집어 녹음 대기 중에 **계속 열어 둔다**. 그래야 두 번째·세 번째
    엎기에서도 사용자 터치 없이 바로 녹음이 시작된다(iOS 는 캡처가 끊기면 권한을 푼다).
    iOS 가 전화·화면 잠금·백그라운드로 트랙을 끊으면 조용히 다시 열어 보고, 그것도 막히면
-   '탭해서 마이크 연결'로 알리고 다음 터치에서 다시 연다. */
+   한 번 탭해서 다시 연결하라고 알린 뒤 다음 터치에서 다시 연다. */
 /* ── 마이크 자동 재연결 (v1.7) ─────────────────────────────
    사용자 요청: "나갔다가 들어와도 마이크 access 안 눌러도 자동으로 켜지게".
    iOS WebKit 은 getUserMedia 에 제스처를 요구하지 않는다 — 막는 것은 '아직 허용하지
@@ -579,11 +581,53 @@ function scheduleSensorQuietCheck() {
   }, SENSOR_QUIET_MS + 400);
 }
 
+/* ── v1.9.5: 한 번의 탭으로 센서 + 마이크 + 오디오 언락 ──────────────
+   iOS 는 앱을 완전히 새로 열 때마다 센서(DeviceMotion)·마이크 권한을 한 번 더 묻는다.
+   예전에는 '센서 연결' 첫 탭 → '마이크 연결' 두 번째 탭으로 나뉘어 보였다.
+   이제 첫 탭 하나에서 센서 권한 창 → (그 창의 허용 탭으로 이어서) 마이크·오디오를 연다.
+   · ensureMicStandby({gesture:true}) 를 쓴다 — 예전 prewarmMic() 는 UI 칩·토스트 갱신이 늦었다.
+   · 두 리스너(armFlipPermission·armMicGesture)가 같은 탭에서 겹쳐도 _connectOnce 로 한 번만 실행.
+   · v1.9.3 rotateTo·v1.9.4 ctxClockOk/repairAudio 경로는 건드리지 않는다. */
+let _connectOnce = null;
+let _connectAnnounce = false;
+async function connectAllInGesture({ announce = false, forceMotion = false } = {}) {
+  if (_connectOnce) { if (announce) _connectAnnounce = true; return _connectOnce; }
+  _connectAnnounce = !!announce;
+  _connectOnce = (async () => {
+    try { unlockAudio(); } catch {}
+    let mres = { ok: !!flip.granted, skipped: true };
+    let newly = false;
+    if ((forceMotion || faceDownPref()) && flip.perm !== "denied") {
+      if (flip.granted) {
+        if (!flip.listening) { try { flip.start(); } catch {} }
+      } else {
+        newly = true;
+        try { mres = await flip.requestPermission(); } catch { mres = { ok: false, reason: "error" }; }
+        if (mres?.ok) { try { flip.start(); } catch {} }
+      }
+    }
+    let micOk = false;
+    try { micOk = await ensureMicStandby({ gesture: true }); } catch { micOk = false; }
+    if (!micOk && S.mode === "live" && (forceMotion || faceDownPref()) && !micStatus().live) {
+      armMicGesture();                    // 이미 장착돼 있으면 no-op, 아니면 다음 탭에서 다시 시도
+    }
+    renderFlipChip();
+    paintFlipReadout(true);
+    paintMicMeter();
+    if (_connectAnnounce) {
+      if (mres?.ok && micOk && newly) toast("녹음 준비됨 · 폰을 엎어 보세요", 2000);
+      else if (mres?.ok && !micOk) toast("센서 연결됨 · 마이크는 화면을 한 번 더 탭하면 연결됩니다", 3000);
+      else if (!mres?.ok && micOk && newly && mres?.reason === "denied") toast("마이크 연결됨 · 센서 권한이 차단되어 있습니다", 3000);
+    }
+    return { motion: mres, mic: micOk };
+  })().finally(() => { _connectOnce = null; _connectAnnounce = false; });
+  return _connectOnce;
+}
+
 /* 마이크가 끊긴 뒤에는 '다음 터치'에서 다시 연다.
    v1.7: 실제 획득(사용자 제스처)은 pointerup·touchend·click 에서 하고,
    pointerdown 에서는 제스처 없이 되는 경우(권한 granted)를 조용히 다시 시도한다.
-   그래서 '마이크 access' 버튼을 다시 누르게 하지 않아도 화면 아무 곳이나 한 번
-   만지면 조용히 연결된다. */
+   v1.9.5: 센서 권한이 아직 없으면 같은 탭에서 센서도 함께 요청한다. */
 function armMicGesture() {
   if (S.mic.armed) return;
   S.mic.armed = true;
@@ -596,13 +640,17 @@ function armMicGesture() {
     events.forEach((t) => document.removeEventListener(t, once, true));
     document.removeEventListener("pointerdown", onDown, true);
   };
-  const once = async () => {
+  const once = async (e) => {
     if (busy) return;
     if (S.mode !== "live" || !faceDownPref()) return detach();
+    const t = e?.target;
+    if (t?.closest?.("#s-flip-on, #s-flip-perm, #rec-face, #s-flip-test, #flip-chip, #s-flip-mic-btn")) return;
     busy = true;
-    const ok = await ensureMicStandby({ gesture: true });
+    const r = await connectAllInGesture();
     busy = false;
-    if (ok) detach();
+    if (r.mic || micStatus().live || S.mic.denied) {
+      if (flip.granted || flip.perm === "denied" || !faceDownPref()) detach();
+    }
   };
   events.forEach((t) => document.addEventListener(t, once, true));
   document.addEventListener("pointerdown", onDown, true);
@@ -611,7 +659,7 @@ function armMicGesture() {
 /* 앱을 새로 열면 iOS 센서 권한은 다시 한 번 필요하다 → 첫 터치에서 조용히 요청
    iOS 가 '사용자 동작'으로 인정하는 이벤트는 pointerup·touchend·click·keydown 이다
    (pointerdown·touchstart 는 인정되지 않아 권한 요청이 거부될 수 있다).
-   성공하기 전에는 리스너를 지우지 않고, 성공하면 정리한다. */
+   v1.9.5: 이 한 번의 탭 안에서 센서 + 마이크 + 오디오 언락을 모두 마친다. */
 function armFlipPermission() {
   if (S.faceArm) return;
   S.faceArm = true;
@@ -624,23 +672,14 @@ function armFlipPermission() {
   const once = async (e) => {
     if (busy) return;
     if (S.mode !== "live" || !faceDownPref()) return detach();
-    if (flip.perm === "denied") return detach();
     const t = e?.target;
     if (t?.closest?.("#s-flip-on, #s-flip-perm, #rec-face, #s-flip-test, #flip-chip, #s-flip-mic-btn")) return;
     busy = true;
-    // 이 탭(제스처) 안에서 마이크도 먼저 열어 둔다 — iOS 는 제스처 밖 호출을 막는다
-    if (!micStatus().live) { try { await prewarmMic(); unlockAudio(); } catch {} }
-    if (flip.granted) { busy = false; renderFlipChip(); return detach(); }
-    const r = await flip.requestPermission();
+    const r = await connectAllInGesture({ announce: true });
     busy = false;
-    if (r.ok) {
-      flip.start();
-      detach();
-      toast("뒤집어 녹음 준비됨 · 폰을 엎어 보세요", 1800);
-    } else {
-      renderFlipChip();
-      if (r.reason === "denied") detach();
-    }
+    const motionDone = r.motion?.ok || flip.granted || flip.perm === "denied";
+    const micDone = r.mic || micStatus().live || S.mic.denied || micStatus().state === "denied";
+    if (motionDone && micDone) detach();
   };
   events.forEach((t) => document.addEventListener(t, once, true));
 }
@@ -721,7 +760,10 @@ function startQuickRecording() {
   if (!Recorder.supported) return toast("이 브라우저에서는 녹음을 지원하지 않습니다");
   if (S.recSheet) { try { S.recStop?.(); } catch {} return; }   // 이미 열린 시트면 정지
   unlockAudio();                       // 제스처 안에서 AudioContext 를 깨운다
-  try { prewarmMic(); } catch {}       // 제스처 안에서 getUserMedia 시작(권한 창도 여기서)
+  /* v1.9.5: prewarmMic() 대신 ensureMicStandby({gesture:true}) — 같은 getUserMedia 를
+     쓰면서도 상태 칩·토스트를 바로 갱신한다. 열린 녹음 시트의 Recorder.start 와는
+     acquireMic 의 단일 실행 잠금으로 한 번만 요청된다. */
+  try { ensureMicStandby({ gesture: true }).catch(() => {}); } catch {}
   if (faceDownPref() && !flip.granted && flip.perm !== "denied") {
     // 이 탭이 센서 권한도 함께 받아 둔다 → 다음부터는 엎기만 하면 된다
     flip.requestPermission({ silent: true }).then((r) => { if (r.ok) flip.start(); }).catch(() => {});
@@ -1155,28 +1197,27 @@ function updateSleepOverlay() {
   renderFlipChip();
 }
 
-/* 타임라인 위의 '뒤집어 녹음' 상태 칩 — 지금 켜져 있는지/권한이 필요한지 보이게 */
+/* 타임라인 위의 '뒤집어 녹음' 상태 칩 — v1.9.5: 센서·마이크를 2단계로 보여 주지 않고
+   한 줄의 단일 상태로 적는다. '탭 한 번으로 연결'을 누르면 같은 탭에서 둘 다 연결된다. */
 function renderFlipChip() {
   const el = $("#flip-chip");
   if (!el) return;
   const show = S.mode === "live" && S.tab !== "settings" && !S.auto.on && (faceDownPref() || flip.state === "active");
   el.hidden = !show;
   if (!show) return;
-  el.dataset.state = flip.state;
   const m = micStatus();
-  el.dataset.mic = flip.state === "active" || m.live ? "live" : S.mic.denied || m.state === "denied" ? "denied" : "lost";
-  let label = flip.state === "need-tap" && flip.perm === "unknown" ? "탭해서 센서 연결" : flip.label;
-  // 센서는 준비됐는데 마이크가 없다면 그 사실을 먼저 알린다(v1.4.1)
-  if (flip.state !== "active" && faceDownPref() && !m.live) {
-    label = S.mic.denied || m.state === "denied" ? "마이크 권한 차단됨 · 설정에서 허용"
-      : micEverAllowed() ? "마이크 연결 대기 · 화면을 한 번 탭"
-      : "탭해서 마이크 연결";
-  }
+  const cs = faceChipStatus({
+    facePref: faceDownPref(), flipState: flip.state, flipPerm: flip.perm,
+    micLive: m.live, micDenied: S.mic.denied || m.state === "denied", micState: m.state,
+    everAllowed: micEverAllowed(),
+  });
+  el.dataset.state = cs.key;
+  el.dataset.mic = cs.mic;
   const t = flip.state === "active" ? ` · ${fmtClock(flip.elapsedSec)}` : "";
   /* v1.7: 마이크를 들고 있는 동안은 5칸 레벨 미터를 함께 보여, 대기 중에도 마이크가
      실제로 소리를 받고 있는지 즉시 확인할 수 있게 한다(0을 무음으로 오탐하지 않는다). */
   const meter = m.held ? `<span class="fc-meter" id="fc-meter" data-s="${m.live ? "live" : "wait"}" aria-hidden="true">${Array.from({ length: 5 }, () => "<i></i>").join("")}</span>` : "";
-  el.innerHTML = `<span class="fc-dot"></span><span>뒤집어 녹음 · ${esc(label)}${t}</span>${meter}`;
+  el.innerHTML = `<span class="fc-dot"></span><span>뒤집어 녹음 · ${esc(cs.label)}${t}</span>${meter}`;
   paintMicMeter();
 }
 
@@ -1581,37 +1622,39 @@ function bindGlobal() {
     }
   });
 
-  /* 타임라인의 상태 칩 → 권한이 없으면 바로 재연결(이 탭이 사용자 제스처다), 있으면 설정으로 */
+  /* 타임라인의 상태 칩 → 한 번의 탭으로 센서·마이크를 함께 연결(v1.9.5).
+     예전에는 센서만 연결하고 돌아와 마이크를 또 눌러야 하는 2단계로 보였다. */
   $("#flip-chip")?.addEventListener("click", async () => {
     if (S.mode !== "live") return;
     if (!faceDownPref()) { setTab("settings"); return; }
-    if (!flip.granted) {
-      const r = await flip.requestPermission();
-      if (r.ok) { flip.start(); toast("센서를 다시 연결했습니다 · 폰을 엎어 보세요", 2000); }
-      else toast(r.reason === "denied" ? "센서 권한이 차단되어 있습니다 · 설정에서 허용해 주세요" : "센서 권한을 확인하지 못했습니다", 3200);
-      renderFlipChip();
+    if (flip.state === "active") { setTab("settings"); return; }
+    const goSettingsFlip = () => {
+      setTab("settings");
+      setTimeout(() => $("#sgroup-flip")?.scrollIntoView({ block: "center", behavior: "smooth" }), 60);
+    };
+    if (flip.perm === "denied") {
+      toast("센서 권한이 차단되어 있습니다 · 설정에서 허용해 주세요", 3200);
+      goSettingsFlip();
       return;
     }
-    if (!flip.listening) { flip.start(); renderFlipChip(); toast("센서 감시를 다시 켰습니다", 1600); return; }
-    // 허용된 상태인데 이벤트가 멈춰 있을 때(백그라운드 복귀 등): 이 탭으로 리스너를 다시 걸고 권한을 재확인한다.
-    //   이미 허용된 권한이라 프롬프트는 뜨지 않는다.
+    /* 이미 둘 다 준비된 상태에서 칩을 누른 것은 '설정 보기'다(예전 동작 유지) */
+    if (flip.granted && flip.listening && flip.hasSignal && micStatus().live) { goSettingsFlip(); return; }
+    const r = await connectAllInGesture({ announce: true });
+    if (r.motion?.reason === "denied") {
+      toast("센서 권한이 차단되어 있습니다 · 설정에서 허용해 주세요", 3200);
+      goSettingsFlip();
+      return;
+    }
+    if (!flip.granted && !r.motion?.ok) { renderFlipChip(); return; }
+    if (!flip.listening) { try { flip.start(); } catch {} }
     if (!flip.hasSignal) {
-      await flip.reanimate();
+      try { await flip.reanimate(); } catch {}
       renderFlipChip();
       setTimeout(() => {
         if (flip.hasSignal) { toast("센서를 다시 붙였습니다 · 폰을 엎어 보세요", 2000); return; }
-        setTab("settings");
-        setTimeout(() => $("#sgroup-flip")?.scrollIntoView({ block: "center", behavior: "smooth" }), 60);
+        goSettingsFlip();
       }, 900);
-      return;
     }
-    // 마이크가 끊겨 있으면 이 탭으로 바로 다시 연다
-    if (!micStatus().live && !S.face.active) {
-      const ok = await ensureMicStandby({ gesture: true });
-      if (ok) { toast("마이크를 연결했습니다 · 폰을 엎어 보세요", 1800); return; }
-    }
-    setTab("settings");
-    setTimeout(() => $("#sgroup-flip")?.scrollIntoView({ block: "center", behavior: "smooth" }), 60);
   });
 
   /* 예열: 예약 녹음 20초마다 확인, 뒤집어 녹음은 첫 탭에서 센서 권한 */
@@ -1687,7 +1730,7 @@ function setTab(tab) {
   $("#fab").hidden = tab !== "timeline";
   if (tab === "timeline") renderTimeline();
   if (tab === "search") { renderSearch(); }
-  if (tab === "people") renderPeople();
+  if (tab === "people") { renderPeople(); refreshVoiceStatus().catch(() => {}); }
   if (tab === "agent") { renderAgent(); setTimeout(() => $("#ask-input")?.focus(), 120); }
   if (tab === "settings") renderSettings();
   else if (typeof flip !== "undefined") {
@@ -1713,6 +1756,7 @@ async function enterDemo() {
 
 async function enterLive() {
   S.mode = "live";
+  loadCachedVoiceStatus();                 // 실제 화자 현황은 live 모드에서만 읽는다(데모에 실제 이름을 보이지 않게);
   /* 기기에 저장해 둔 화자 이름 표를 먼저 읽는다 — 기록을 그릴 때부터 이름이 보이게 */
   S.spkNames = await store.speakerNamesAll().catch(() => ({})) || {};
   showChrome();
@@ -1734,6 +1778,7 @@ async function enterLive() {
   restoreFaceDown();                       // 저장된 뒤집어 녹음 설정을 되살린다(v1.5.1)
   checkLocalRecovery().catch(() => {});
   refreshQueue({ force: true }).then(() => queueTick(true));   // 기기에 남은 업로드를 먼저 보낸다
+  refreshVoiceStatus({ force: true }).catch(() => {});
   syncNow();
 }
 
@@ -1840,6 +1885,7 @@ async function syncNow({ manual = false, auto = false } = {}) {
     hideConnBar();
     S.lastSync = Date.now();
     await store.setKV("lastSync", S.lastSync).catch(() => {});
+    refreshVoiceStatus().catch(() => {});
     flushPending().catch(() => {});
     refreshQueue();
     S.syncState = "idle";
@@ -2461,29 +2507,108 @@ function initialOf(name = "") {
   return s.slice(0, 1);
 }
 
+function voiceRowOfName(name = "") {
+  const view = voiceStatusView(S.voice.status);
+  return view.rows.find((r) => normName(r.name) === normName(name)) || null;
+}
+
+function voicePanelHtml(row) {
+  if (!row) return "";
+  const crit = row.criteria || {};
+  const totalMax = Math.max(1, Number(crit.total_sec) || 30);
+  const recMax = Math.max(1, Number(crit.records) || 2);
+  const pct = row.ready ? 100 : Math.max(0, Math.min(99, Math.round(Math.min(row.totalSec / totalMax, row.records / recMax) * 100)));
+  return `<div class="voice-box ${row.ready ? "ok" : "need"}">
+    <div class="vb-head"><b>${row.ready ? "자동 호명 준비됨" : "목소리 색인 표본 부족"}</b><span>${esc(voiceNeedText(row))}</span></div>
+    <div class="vb-bar"><i style="width:${pct}%"></i></div>
+    <div class="vb-num">${esc(voiceProgressText(row))}</div>
+    <p class="note">${row.ready
+      ? "다음 녹음부터 닮은 목소리에 이 이름이 자동으로 붙습니다."
+      : "아래 최근 기록 하나를 열어 이 사람이 말한 문장(또는 화자)을 이름으로 지정하면 표본이 쌓입니다. 한 녹음에서 10초 이상 말하면 그 기록이 표본 1개가 됩니다."}</p>
+  </div>`;
+}
+
+function voiceCandidateRecords(name) {
+  const nm = normName(name);
+  const used = (rec) => (rec.speakers || []).some((s) => normName(s) === nm) ||
+    (rec.segments || []).some((s) => normName(s.speaker) === nm);
+  return S.records.filter((r) => (r.segments || []).length && !used(r)).slice(0, 5);
+}
+
+function recordPickHtml(recs, name) {
+  if (!recs.length) return `<p class="note">열 수 있는 다른 기록이 아직 없습니다.</p>`;
+  return `<div class="vpick-list">${recs.map((rec) => `<button class="vpick" data-rid="${esc(rec.id)}">
+    <span class="vp-main"><b>${esc(rec.title || "제목 없는 기록")}</b><span>${esc(fmtDay(rec.started_at))} · ${esc(fmtTime(rec.started_at))} · ${esc(fmtDuration(rec.duration_sec || 0))}</span></span>
+    <span class="vp-go">화자 지정 →</span>
+  </button>`).join("")}</div>`;
+}
+
 function renderPeople() {
   const list = $("#people-list");
   const sum = $("#people-sum");
+  const voiceEl = $("#people-voice");
   if (!list) return;
   const people = speakerIndex();
+  const view = voiceStatusView(S.voice.status);
   const unknown = S.records.filter((r) => !(r.speakers || []).length && (r.segments || []).length).length;
   if (sum) sum.innerHTML = `<span><b>${people.length}</b>명의 화자</span><span><b>${S.records.length}</b>개 기록</span>${unknown ? `<span><b>${unknown}</b>건 화자 미확인</span>` : ""}`;
+  if (voiceEl) {
+    if (S.mode !== "live" || !view.hasData) {
+      voiceEl.innerHTML = "";
+    } else {
+      voiceEl.innerHTML = `<section class="voice-card" id="voice-card">
+        <div class="vc-head"><b>목소리 색인</b><span>${view.need.length ? `표본 부족 ${view.need.length}명` : "모두 준비됨"}</span></div>
+        <p class="vc-desc">녹음 <b>2개 · 합계 30초</b>(한 녹음 10초 이상)를 넘으면 다음부터 이름이 자동으로 붙습니다.</p>
+        <div class="vneed-list">${view.need.length ? view.need.map((r) => `<button class="vneed" data-vname="${esc(r.name)}">
+          <span class="vn-main"><b>${esc(r.name)}</b><span>${esc(voiceProgressText(r))}</span></span>
+          <span class="vn-gap">${esc(voiceNeedText(r))}</span>
+        </button>`).join("") : `<p class="note">${view.rows.length}명 모두 자동 호명 준비가 됐습니다.</p>`}</div>
+      </section>`;
+      bindVoiceNeedButtons(voiceEl);
+    }
+  }
   if (!people.length) {
     list.innerHTML = `<div class="empty"><h3>아직 확인된 화자가 없습니다</h3><p>전사가 끝난 기록에서 화자 이름이 잡히면<br>여기에 사람별로 모입니다.</p></div>`;
     return;
   }
-  list.innerHTML = people.map((p) => `<button class="person" data-name="${esc(p.name)}">
+  list.innerHTML = people.map((p) => {
+    const vr = view.rows.find((r) => normName(r.name) === normName(p.name));
+    const vb = vr && !vr.ready ? `<span class="vbadge">${esc(voiceNeedText(vr))}</span>` : vr?.ready ? `<span class="vbadge ok">색인 준비</span>` : "";
+    return `<button class="person" data-name="${esc(p.name)}">
     <span class="avatar">${esc(initialOf(p.name))}</span>
-    <span class="p-main"><b>${esc(p.name)}</b><span>기록 ${p.records.size} · 문장 ${p.segs}${p.last ? ` · 최근 ${esc(fmtDay(new Date(p.last).toISOString()))}` : ""}</span></span>
+    <span class="p-main"><b>${esc(p.name)}</b><span>기록 ${p.records.size} · 문장 ${p.segs}${p.last ? ` · 최근 ${esc(fmtDay(new Date(p.last).toISOString()))}` : ""}</span>${vb}</span>
     <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-  </button>`).join("");
+  </button>`;
+  }).join("");
   $$("#people-list .person").forEach((b) => b.addEventListener("click", () => openPerson(b.dataset.name)));
 }
 
-function openPerson(name) {
+function openVoicePerson(name) {
+  const row = voiceRowOfName(name);
+  const p = speakerIndex().find((x) => x.name === name) || speakerIndex().find((x) => normName(x.name) === normName(name));
+  if (p) return openPerson(p.name, row);
+  const recs = voiceCandidateRecords(name).slice(0, 6);
+  const sheet = openSheet({
+    title: name,
+    sub: `<span>목소리 색인 표본 ${esc(voiceProgressText(row))}</span>`,
+    body: `<div style="padding:4px 2px 0">
+      ${voicePanelHtml(row)}
+      <h3 style="font-size:13px;margin:14px 0 6px;color:var(--ink-2)">최근 기록에서 화자 지정하기</h3>
+      ${recordPickHtml(recs, name)}
+    </div>`,
+    tall: true,
+  });
+  $$(".vpick", sheet).forEach((b) => b.addEventListener("click", () => {
+    const rec = S.records.find((r) => r.id === b.dataset.rid);
+    if (rec) openDetail(rec);
+  }));
+}
+
+function openPerson(name, voiceRow = null) {
   const people = speakerIndex();
   const p = people.find((x) => x.name === name);
-  if (!p) return;
+  if (!p) return openVoicePerson(name);
+  const vr = voiceRow || voiceRowOfName(name);
   const byRec = new Map();
   for (const l of p.lines) {
     if (!byRec.has(l.rec.id)) byRec.set(l.rec.id, { rec: l.rec, lines: [] });
@@ -2504,13 +2629,24 @@ function openPerson(name) {
         ${lines.length > 3 ? `<span style="display:block;font-size:11px;color:var(--muted-2);margin-top:6px">외 ${lines.length - 3}문장</span>` : ""}
       </button>
     </section>`).join("");
+  const more = vr && !vr.ready ? voiceCandidateRecords(name) : [];
   const sheet = openSheet({
     title: name,
     sub: `<span>기록 ${p.records.size} · 문장 ${p.segs}</span>`,
-    body: rows || `<div class="empty"><h3>문장이 아직 없습니다</h3><p>이 기록은 전사 대기 중입니다.</p></div>`,
+    body: `<div style="padding:4px 2px 0">
+      ${voicePanelHtml(vr)}
+      ${rows || `<div class="empty"><h3>문장이 아직 없습니다</h3><p>이 기록은 전사 대기 중입니다.</p></div>`}
+      ${more.length ? `<section class="detail-sec"><h3>표본 더하기 · 최근 기록</h3>
+        <p class="note" style="margin:0 0 8px">다른 녹음을 열어 이 사람의 문장 화자를 지정하면 표본이 하나 늘어납니다.</p>
+        ${recordPickHtml(more, name)}</section>` : ""}
+    </div>`,
     tall: true,
   });
   $$(".p-line", sheet).forEach((b) => b.addEventListener("click", () => {
+    const rec = S.records.find((r) => r.id === b.dataset.rid);
+    if (rec) openDetail(rec);
+  }));
+  $$(".vpick", sheet).forEach((b) => b.addEventListener("click", () => {
     const rec = S.records.find((r) => r.id === b.dataset.rid);
     if (rec) openDetail(rec);
   }));
@@ -3661,6 +3797,71 @@ function syncSheetOpen() {
   document.body.classList.toggle("sheet-open", !!(root && root.querySelector(".sheet")));
 }
 
+/* ── v1.9.5: 목소리 색인 표본 현황(경량 status) ─────────────────────
+   파이프라인이 `_state/voiceprint_status.json` 에 남긴 사람별 표본 수·누적 초를 읽는다.
+   자동 호명 기준(녹음 2개·합계 30초, 한 녹음 10초 이상)에 못 미치는 사람을
+   인물·설정 화면에 보여 주어 '한 번만 더 지정하면 끝'을 알 수 있게 한다. */
+const VOICE_STATUS_KEY = "hemory.voiceStatus";
+const VOICE_STATUS_REFRESH_MS = 3 * 60 * 1000;
+
+function loadCachedVoiceStatus() {
+  try {
+    const x = JSON.parse(localStorage.getItem(VOICE_STATUS_KEY) || "null");
+    if (x?.status && typeof x.status === "object") {
+      S.voice = { status: x.status, fetchedAt: Number(x.fetchedAt) || 0, sig: JSON.stringify(x.status) };
+    }
+  } catch {}
+}
+
+async function refreshVoiceStatus({ force = false } = {}) {
+  if (S.mode !== "live" || !drive.hasSession) return false;
+  if (!force && S.voice.fetchedAt && Date.now() - S.voice.fetchedAt < VOICE_STATUS_REFRESH_MS) return false;
+  try {
+    const txt = await drive.stateText("voiceprint_status.json");
+    S.voice.fetchedAt = Date.now();
+    if (!txt) return false;
+    const data = JSON.parse(txt);
+    const sig = JSON.stringify(data);
+    if (sig === S.voice.sig) return false;
+    S.voice = { status: data, fetchedAt: Date.now(), sig };
+    try { localStorage.setItem(VOICE_STATUS_KEY, JSON.stringify({ status: data, fetchedAt: S.voice.fetchedAt })); } catch {}
+    paintVoiceStatus();
+    return true;
+  } catch (e) {
+    console.warn("voice status", e);
+    return false;
+  }
+}
+
+function voiceStatusSummaryHtml(view) {
+  if (!view?.hasData) return `<span class="voice-dim">아직 상태 없음</span>`;
+  const ready = view.ready.length, need = view.need.length;
+  return `<b>${ready}</b>명 준비 · <b>${need}</b>명 표본 부족`;
+}
+
+function voiceNeedListHtml(view) {
+  if (!view?.hasData) return `<p class="note">맥 파이프라인이 목소리 색인 현황을 올리면 여기에 표시됩니다.</p>`;
+  if (!view.need.length) return `<p class="note">${view.rows.length}명 모두 자동 호명 준비가 됐습니다.</p>`;
+  return `<div class="vneed-list">${view.need.map((r) => `<button class="vneed" data-vname="${esc(r.name)}">
+    <span class="vn-main"><b>${esc(r.name)}</b><span>${esc(voiceProgressText(r))}</span></span>
+    <span class="vn-gap">${esc(voiceNeedText(r))}</span>
+  </button>`).join("")}</div>`;
+}
+
+function bindVoiceNeedButtons(root = document) {
+  $$(".vneed", root).forEach((b) => b.addEventListener("click", () => openVoicePerson(b.dataset.vname)));
+}
+
+function paintVoiceStatus() {
+  if (S.mode !== "live") return;
+  const view = voiceStatusView(S.voice.status);
+  const sum = $("#s-voice-sum");
+  if (sum) sum.innerHTML = voiceStatusSummaryHtml(view);
+  const need = $("#s-voice-need");
+  if (need) { need.innerHTML = voiceNeedListHtml(view); bindVoiceNeedButtons(need); }
+  if (S.tab === "people" && S.mode) renderPeople();
+}
+
 /* ────────────────────────────────── 설정 ── */
 function connState() {
   if (!drive.hasSession) return "—";
@@ -3707,6 +3908,13 @@ async function renderSettings() {
     <button class="btn btn-line btn-block" id="s-key-save">키 저장</button>
   </div>
 
+  <div class="sgroup" id="sgroup-voice">
+    <h2>목소리 색인</h2>
+    <div class="srow"><span class="k">자동 호명 준비</span><span class="v" id="s-voice-sum">${voiceStatusSummaryHtml(voiceStatusView(S.voice.status))}</span></div>
+    <div id="s-voice-need">${voiceNeedListHtml(voiceStatusView(S.voice.status))}</div>
+    <p class="note">녹음에서 화자 이름을 지정하면 그 목소리가 색인에 쌓입니다. <b>서로 다른 녹음 2개·합계 30초</b>(한 녹음에서 10초 이상)를 넘으면 다음부터 이름이 자동으로 붙습니다. 부족한 사람은 <b>인물</b> 탭에서도 볼 수 있고, 누르면 바로 지정할 녹음을 고를 수 있습니다.</p>
+  </div>
+
   <div class="sgroup">
     <h2>인증 설정 · 최초 1회</h2>
     <div class="srow"><span class="k">Client ID</span><span class="v">${drive.configured ? "설정됨" : "없음"}</span></div>
@@ -3720,9 +3928,9 @@ async function renderSettings() {
     <h2>아이폰에서 쓰기</h2>
     <div class="srow"><span class="k">홈 화면 앱</span><span class="v">${standalone ? "앱 모드로 실행 중" : "Safari 공유 → 홈 화면에 추가"}</span></div>
     <p class="note">① Safari로 이 페이지를 연 뒤 <b>공유 → 홈 화면에 추가</b>하면 주소창 없는 앱처럼 열립니다.<br>
-    ② 화면이 꺼져도 계속 녹음하려면 <b>음성 메모</b>로 녹음한 뒤 공유 → <b>Google 드라이브</b> → <b>${esc(CONFIG.rootFolder)} / ${esc(CONFIG.inboxFolder)}</b>에 저장하세요. 맥이 자동으로 전사합니다.<br>
+    ② <b>화면이 꺼져도 계속 녹음</b>하려면 동작 버튼·뒷면 탭으로 <b>음성 메모</b>를 녹음하고 단축어가 <b>${esc(CONFIG.rootFolder)} / ${esc(CONFIG.inboxFolder)}</b>에 자동 저장하게 하세요. 맥이 전사합니다.<br>
     ③ 짧은 메모는 이 앱의 녹음 버튼으로 바로 남길 수 있습니다.</p>
-    <button class="btn btn-line btn-block" id="s-guide">아이폰 단축어 가이드 보기</button>
+    <button class="btn btn-line btn-block" id="s-guide">화면 꺼짐 녹음 · 단축어 가이드</button>
   </div>
 
   <div class="sgroup" id="sgroup-schedule">
@@ -3758,11 +3966,11 @@ async function renderSettings() {
       <div class="flip-now" id="s-flip-now">—</div>
       <div class="flip-verdict" id="s-flip-verdict" data-pose="${flip.pose}">${flip.active ? "녹음 중입니다" : "폰을 엎으면 이 칸이 검게 바뀝니다"}</div>
     </div>
-    <button class="btn btn-line btn-block" id="s-flip-perm">센서 권한 허용 · 다시 요청</button>
-    <button class="btn btn-ghost btn-block" id="s-flip-mic-btn">마이크 다시 연결</button>
+    <button class="btn btn-primary btn-block" id="s-flip-perm">탭 한 번으로 연결 · 센서 + 마이크</button>
+    <button class="btn btn-ghost btn-block" id="s-flip-mic-btn">마이크만 다시 연결</button>
     <a class="btn btn-ghost btn-block" href="demo/flip-lab.html" target="_blank" rel="noopener">센서 테스트 열기 (녹음 없이 확인)</a>
     <p class="note">켜 두면 <b>어느 화면에 있든</b> 폰을 엎기만 하면 1.5초 뒤 녹음이 시작되고 화면은 검게 절전합니다. 다시 들면 자동 저장.<br>
-    아이폰은 앱을 새로 열 때마다 센서 권한을 한 번 더 물어봅니다(브라우저 보안 규칙). 위 상태가 <b>허용됨 · 신호 정상</b>이면 준비된 것이고, <b>확인 필요</b>면 <b>센서 권한 허용</b>을 한 번 눌러 주세요.<br>
+    아이폰은 앱을 새로 열 때마다 센서·마이크 권한을 한 번 더 묻습니다(브라우저 보안 규칙). 이제 <b>화면 아무 곳이나 첫 1탭</b>에서 센서 권한 → 마이크·오디오 순서로 한꺼번에 연결합니다. 상태 칩의 <b>탭 한 번으로 연결</b>을 눌러도 됩니다.<br>
     <b>마이크는 한 번 열면 계속 들고 있습니다</b> — 그래서 두 번째·세 번째 엎기에도 다시 세팅할 필요가 없습니다. 앱을 잠깐 <b>나갔다 돌아와도</b> 마이크·센서를 다시 묻지 않고 이어 씁니다(트랙이 살아 있으면 그대로, iOS가 끊었으면 조용히 다시 연결). 대기 중에는 아이폰 상단에 <b>주황색 마이크 표시</b>가 남습니다(소리를 담고 있지는 않습니다). 전화·화면 잠금으로 끊겨 상태가 바뀌면 이 화면의 <b>마이크 다시 연결</b>을 누르거나 화면을 한 번 탭하면 됩니다.</p>
   </div>
 
@@ -3826,6 +4034,7 @@ async function renderSettings() {
   });
   $("#s-demo-exit")?.addEventListener("click", () => { S.mode = null; S.records = []; location.reload(); });
   $("#s-guide")?.addEventListener("click", openShortcutGuide);
+  bindVoiceNeedButtons(body);
 
   /* 예약 녹음 */
   $("#s-sch-on").addEventListener("click", () => {
@@ -3872,7 +4081,7 @@ async function renderSettings() {
     }
     const r = await flip.enable();
     const usable = r.ok || r.reason === "timeout" || r.reason === "unknown";
-    if (usable) { prewarmMic(); unlockAudio(); ensureMicStandby(); }
+    if (usable) { unlockAudio(); ensureMicStandby({ gesture: true }).catch?.(() => {}); }
     setFaceDown(usable);
     renderSettings();
     toast(
@@ -3882,15 +4091,17 @@ async function renderSettings() {
         : "센서 권한이 거부되었습니다 · 아이폰 설정 → 앱 → 동작 및 방향 접근", 3600);
   });
   $("#s-flip-perm")?.addEventListener("click", async () => {
-    const r = await flip.requestPermission();
-    if (r.ok || r.reason === "timeout" || r.reason === "unknown") { prewarmMic(); unlockAudio(); ensureMicStandby({ gesture: true }); }
-    flip.setArmed(faceDownPref() || r.ok);
-    if (r.ok && !faceDownPref()) setFaceDown(true);
+    const r = await connectAllInGesture({ forceMotion: true });
+    if (r.motion?.ok) {
+      if (!faceDownPref()) setFaceDown(true);
+      else flip.setArmed(true);
+    }
     renderSettings();
     toast(
-      r.ok ? "센서 권한을 허용했습니다"
-        : r.reason === "timeout" || r.reason === "unknown" ? "권한 창이 응답하지 않았습니다 · 한 번 더 눌러 주세요"
-        : "권한이 거부되었습니다 · 아이폰 설정 → 앱 → 동작 및 방향 접근", 3600);
+      r.motion?.ok && r.mic ? "센서와 마이크를 연결했습니다 · 폰을 엎어 보세요"
+        : r.motion?.ok ? "센서를 연결했습니다 · 마이크는 한 번 더 탭해 주세요"
+        : r.motion?.reason === "denied" ? "권한이 거부되었습니다 · 아이폰 설정 → 앱 → 동작 및 방향 접근"
+        : "권한 창이 응답하지 않았습니다 · 한 번 더 눌러 주세요", 3600);
   });
   $("#s-flip-mic-btn")?.addEventListener("click", async () => {
     const ok = await ensureMicStandby({ gesture: true });
@@ -3905,41 +4116,84 @@ async function renderSettings() {
 }
 
 /* ────────────────────────────────── 아이폰 단축어 가이드 ── */
-function openShortcutGuide() {
+async function openShortcutGuide() {
   const inbox = `${CONFIG.rootFolder} / ${CONFIG.inboxFolder}`;
-  openSheet({
-    title: "아이폰 단축어 가이드",
-    sub: "한 번만 만들면 음성 메모가 바로 드라이브로",
+  let inboxUrl = "";
+  if (S.mode === "live" && drive.hasSession) {
+    try { inboxUrl = await drive.inboxUrl(); } catch {}
+  }
+  if (!inboxUrl) inboxUrl = `https://drive.google.com/drive/search?q=${encodeURIComponent(`${CONFIG.rootFolder}/${CONFIG.inboxFolder}`)}`;
+  const copyText = [
+    "[Hemory 화면 꺼짐 녹음 · 한 번만 설정]",
+    `1) 동작 버튼: 설정 > 동작 버튼 > 음성 메모 (또는 뒷면 탭: 설정 > 손쉬운 사용 > 터치 > 뒷면 탭 > 이중 탭 > 'Hemory 녹음 시작')`,
+    "2) 단축어 앱 > + > 'Hemory 녹음 시작' > 새 음성 메모 녹음 (실행 시 보이기 끔)",
+    "3) 단축어 앱 > + > 'Hemory에 저장' > 음성 녹음 찾기(최신 1개) > 파일 저장(Google 드라이브 > " + inbox + ")",
+    "4) 단축어 앱 > 자동화 > + > 앱 > 음성 메모 > 닫힐 때 > 실행 전 확인 끔 > 'Hemory에 저장'",
+    "5) 녹음 끝: 음성 메모를 닫으면 _inbox로 자동 저장 → 맥이 전사",
+    "폴더: " + inboxUrl,
+  ].join("\n");
+  const sheet = openSheet({
+    title: "아이폰 단축어 · 화면 꺼짐 녹음 가이드",
+    sub: "한 번만 만들면 동작 버튼·뒷면 탭으로 잠금 상태에서 녹음",
     body: `<div style="padding:2px 2px 0">
-      <div class="guide-block">
-        <h3>① 음성 메모 → 드라이브 원탭 업로드</h3>
-        <div class="guide-step"><b>1</b><span>단축어 앱 → 오른쪽 위 <b>+</b> → 이름을 <b>Hemory에 저장</b>으로.</span></div>
-        <div class="guide-step"><b>2</b><span>아래 검색창에서 <b>파일 저장</b>(Save File) 액션 추가.</span></div>
-        <div class="guide-step"><b>3</b><span>액션의 <b>서비스 위치</b>에서 <b>Google 드라이브</b> → 경로 <b>${esc(inbox)}</b> 선택.</span></div>
-        <div class="guide-step"><b>4</b><span>입력은 <b>단축어 입력</b> 그대로 두고, <b>덮어쓰기 확인</b>은 끄기.</span></div>
-        <div class="guide-step"><b>5</b><span>(선택) 단축어 수정 화면 → 공유 → <b>홈 화면에 추가</b>.</span></div>
-        <div class="guide-step"><b>6</b><span>음성 메모 앱 → 녹음 선택 → <b>공유</b> → 목록을 넘겨 <b>Hemory에 저장</b> 탭. 자주 쓰면 공유 시트에서 위로 올려 두세요.</span></div>
-        <p class="note" style="margin:10px 0 0">저장된 파일은 맥이 다음 실행에 전사·요약해 달별 폴더로 옮깁니다.</p>
+      <div class="guide-block guide-main">
+        <h3>① 진짜 노터치 · 화면 꺼짐 녹음 (동작 버튼 / 뒷면 탭)</h3>
+        <a class="btn btn-primary btn-block" id="guide-open-inbox" href="${esc(inboxUrl)}" target="_blank" rel="noopener">드라이브 _inbox 폴더 열기</a>
+        <p class="note" style="margin:8px 0 10px">위 링크는 <b>${esc(inbox)}</b> 폴더입니다. 파일이 여기 들어오면 맥이 15초 안에 집어 전사합니다.</p>
+        <div class="guide-step"><b>1</b><span><b>동작 버튼</b>: 설정 → 동작 버튼 → 옆으로 넘겨 <b>음성 메모</b> 선택. 한 번 누르면 잠금 상태·화면이 꺼져도 녹음 시작/정지합니다.</span></div>
+        <div class="guide-step"><b>2</b><span><b>뒷면 탭</b>: 설정 → 손쉬운 사용 → 터치 → 뒷면 탭 → <b>이중 탭</b> → 아래 ③에서 만든 <b>Hemory 녹음 시작</b> 선택.</span></div>
+        <div class="guide-step"><b>3</b><span>단축어 앱 → <b>+</b> → 이름 <b>Hemory 녹음 시작</b> → 검색에서 <b>새 음성 메모 녹음</b> 추가 → 펼쳐서 <b>실행 시 보이기</b> 끄기.</span></div>
+        <p class="note">Apple 제약으로 단축어의 <b>오디오 녹음</b> 액션은 화면이 잠기면 멈춥니다. 그래서 화면 꺼짐 녹음은 반드시 <b>음성 메모</b>로 합니다.</p>
       </div>
 
       <div class="guide-block">
-        <h3>② 정한 요일·시간에 자동 알림(또는 앱 열기)</h3>
+        <h3>② 음성 메모 → 드라이브 _inbox 자동 저장</h3>
+        <div class="guide-step"><b>1</b><span>단축어 앱 → <b>+</b> → 이름 <b>Hemory에 저장</b> → 검색에서 <b>음성 녹음 찾기</b>(Find Voice Recording, iOS 26+) 추가. 옵션은 <b>최근 항목 1개 · 최신순</b>으로.</span></div>
+        <div class="guide-step"><b>2</b><span>(선택) <b>이름 설정</b>을 붙여 파일 이름 앞에 날짜·시간을 넣어도 됩니다. 안 해도 맥이 m4a의 녹음 시각을 읽습니다.</span></div>
+        <div class="guide-step"><b>3</b><span><b>파일 저장</b> 추가 → <b>저장 위치 묻기</b> 끄기 → 서비스 위치 <b>Google 드라이브</b> → 경로 <b>${esc(inbox)}</b> 선택 → <b>덮어쓰기 확인</b> 끄기.</span></div>
+        <div class="guide-step"><b>4</b><span>단축어 앱 → 하단 <b>자동화</b> → <b>+</b> → <b>앱</b> → <b>음성 메모</b> → <b>닫힐 때</b>(종료될 때) → <b>실행 전 확인</b> 끄기 → 다음 동작 <b>Hemory에 저장</b>.</span></div>
+        <p class="note">이제 동작 버튼으로 녹음 → 멈춤 → 음성 메모를 닫으면 파일이 자동으로 <b>_inbox</b>에 올라갑니다. 화면은 계속 꺼져 있어도 됩니다.<br>
+        <b>음성 녹음 찾기</b>가 단축어 목록에 없으면: 단축어 수정 → ⓘ(정보) → <b>공유 시트에 표시</b>를 켜고 입력 유형을 <b>오디오·파일</b>로 둔 다음, 음성 메모에서 녹음 선택 → <b>공유</b> → <b>Hemory에 저장</b>을 누르세요(2탭).<br>
+        <b>파일 저장</b>에 Google 드라이브가 안 보이면 파일 앱 → 둘러보기 → <b>편집</b>에서 Google 드라이브를 켜 주세요.</p>
+      </div>
+
+      <div class="guide-block">
+        <h3>③ 앱이 받은 파일을 처리하는 순서</h3>
+        <div class="guide-step"><b>1</b><span>파일이 <b>_inbox</b>에 올라오면 맥 파이프라인이 15초 안에 집어 전사·요약·화자 구분을 합니다.</span></div>
+        <div class="guide-step"><b>2</b><span>끝나면 <b>YYYY-MM</b> 월 폴더로 옮기고 전사 JSON을 만들며, 앱 타임라인에는 자동으로 나타납니다.</span></div>
+        <div class="guide-step"><b>3</b><span>녹음 시작 시각은 파일 이름 스탬프 → m4a 녹음 시각 → (인박스면) 업로드 시각 − 길이 순서로 잡습니다.</span></div>
+        <div class="guide-step"><b>4</b><span>예전 녹음은 음성 메모 → 공유 → <b>Hemory에 저장</b>으로 같은 폴더에 넣을 수 있습니다.</span></div>
+      </div>
+
+      <div class="guide-block">
+        <h3>④ 정한 요일·시간에 자동 알림(또는 앱 열기)</h3>
         <div class="guide-step"><b>1</b><span>단축어 앱 → 하단 <b>자동화</b> → <b>+</b> → <b>특정 시간</b>.</span></div>
         <div class="guide-step"><b>2</b><span>시간(예: 09:00), 반복은 <b>매일</b> 또는 요일 지정에서 필요한 요일만.</span></div>
-        <div class="guide-step"><b>3</b><span>동작: <b>알림 표시</b>(놓치지 않게) 또는 <b>앱 열기 → 음성 메모</b>(바로 녹음 화면).</span></div>
+        <div class="guide-step"><b>3</b><span>동작: <b>알림 표시</b> 또는 <b>앱 열기 → 음성 메모</b>.</span></div>
         <div class="guide-step"><b>4</b><span><b>실행 전 확인</b>을 끄면 잠금을 풀지 않아도 알림이 뜨고, 켜면 실행 전에 한 번 물어봅니다.</span></div>
-        <p class="note" style="margin:10px 0 0">이 앱으로 받으려면 자동화의 앱 열기를 <b>Hemory 홈 화면 앱</b>으로 두고, 설정 → <b>예약 녹음</b>에서 요일·시간을 켜 두세요. 앱이 열린 상태에서 영역 안이면 자동으로 녹음을 시작합니다.</p>
+        <p class="note">이 앱으로 받으려면 자동화의 앱 열기를 <b>Hemory 홈 화면 앱</b>으로 두고, 설정 → <b>예약 녹음</b>에서 요일·시간을 켜 두세요.</p>
       </div>
 
       <div class="guide-block">
-        <h3>③ 동작 버튼에 음성 메모 달기</h3>
-        <div class="guide-step"><b>1</b><span>설정 → <b>동작 버튼</b> → 옆으로 넘겨 <b>음성 메모</b> 선택.</span></div>
-        <div class="guide-step"><b>2</b><span>이제 버튼을 길게 누르면 녹음이 바로 시작됩니다. (카메라·손전등 등 기존 기능은 다른 걸로 바꿀 수 있습니다)</span></div>
-        <p class="note" style="margin:10px 0 0">동작 버튼에서 음성 메모가 보이지 않으면 설정 → 동작 버튼 → <b>단축어</b>를 고르고 ①에서 만든 단축어를 연결해도 됩니다.</p>
+        <h3>복붙용 요약</h3>
+        <pre class="guide-copy" id="guide-copy-text">${esc(copyText)}</pre>
+        <button class="btn btn-line btn-block" id="guide-copy">단계 복사</button>
       </div>
 
       <p class="note">더 자세한 내용은 저장소 <b>docs/iphone.md</b> 에도 있습니다.</p>
     </div>`,
+    tall: true,
+  });
+  $("#guide-copy", sheet)?.addEventListener("click", async () => {
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(copyText);
+      else {
+        const ta = document.createElement("textarea");
+        ta.value = copyText; document.body.appendChild(ta); ta.select();
+        document.execCommand?.("copy"); ta.remove();
+      }
+      toast("단축어 단계를 복사했습니다");
+    } catch { toast("복사가 막혔습니다 · 위 요약을 길게 눌러 복사해 주세요", 2800); }
   });
 }
 
@@ -4076,7 +4330,7 @@ function openRecorder({ autoStart = false } = {}) {
     faceBtn.disabled = true;
     const r = await flip.enable();            // 탭 안에서 곧바로 센서 권한 요청
     const usable = r.ok || r.reason === "timeout" || r.reason === "unknown";
-    if (usable) { prewarmMic(); unlockAudio(); } // 마이크·오디오도 미리 열어 둔다(제스처가 있을 때)
+    if (usable) { unlockAudio(); ensureMicStandby({ gesture: true }).catch?.(() => {}); } // 마이크·오디오도 미리 열어 둔다(제스처가 있을 때)
     faceBtn.disabled = false;
     if (!usable) {
       return toast(r.reason === "unsupported" ? "이 브라우저는 센서를 지원하지 않습니다" : "아이폰 설정 → 앱 → 동작 및 방향 접근을 허용해야 쓸 수 있습니다");

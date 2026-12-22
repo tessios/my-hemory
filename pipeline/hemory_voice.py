@@ -46,6 +46,7 @@ import numpy as np
 
 SAMPLE_RATE = 16000
 VOICEPRINT_FILE = "voiceprints.json"          # v1.8.5 이전 단일 파일(읽기만)
+VOICEPRINT_STATUS_FILE = "voiceprint_status.json"  # 앱 표시용 경량 현황(벡터 없음, v1.9.5)
 
 
 def VOICEPRINT_FILE_BY_METHOD(method: str) -> str:
@@ -491,6 +492,66 @@ def index_ready(rec: dict) -> bool:
     return len(samples) >= MIN_INDEX_RECORDS and sum(float(s.get("sec") or 0) for s in samples.values()) >= MIN_INDEX_SEC
 
 
+def voiceprint_status(vp: dict) -> dict:
+    """앱 인물 화면에 보여 줄 경량 현황 — 성문 벡터(v)는 절대 넣지 않는다(v1.9.5).
+
+    자동 호명 기준: 한 녹음에서 그 이름으로 **10초 이상**(MIN_LEARN_TOTAL_SEC) 말해
+    표본으로 등록되고, **서로 다른 녹음 2개·합계 30초 이상**(MIN_INDEX_RECORDS·MIN_INDEX_SEC).
+    아직 못 채운 사람의 부족분을 숫자로 남겨, 사용자가 녹음 하나만 더 지정하면 끝낼 수 있게 한다.
+    """
+    people_out = {}
+    for name, rec in (vp.get("people") or {}).items():
+        samples = (rec or {}).get("samples") or {}
+        secs = []
+        for s in samples.values():
+            try:
+                secs.append(max(0.0, float((s or {}).get("sec") or 0)))
+            except Exception:
+                secs.append(0.0)
+        raw_total = sum(secs)
+        total = round(raw_total, 1)
+        longest = round(max(secs, default=0.0), 1)
+        n = len(secs)
+        qualified = sum(1 for x in secs if x >= MIN_LEARN_TOTAL_SEC)
+        need_records = max(0, MIN_INDEX_RECORDS - n)
+        need_raw = max(0.0, MIN_INDEX_SEC - raw_total)
+        need_sec = round(need_raw, 1)
+        if need_raw > 0 and need_sec <= 0:
+            need_sec = 0.1                      # 원합 29.96초 같은 경계에서 '30.0/30 · 부족' 모순을 막는다
+        ready = index_ready(rec)
+        missing = []
+        if not ready:
+            if need_records > 0:
+                missing.append(f"녹음 {need_records}개 더")
+            if need_sec > 0:
+                missing.append(f"{need_sec:g}초 더")
+            if longest < MIN_LEARN_TOTAL_SEC:
+                missing.append(f"한 녹음에서 {MIN_LEARN_TOTAL_SEC:g}초 이상")
+        people_out[name] = {
+            "ready": bool(ready),
+            "records": n,
+            "qualified_records": qualified,
+            "total_sec": total,
+            "longest_sec": longest,
+            "need_records": need_records,
+            "need_sec": need_sec,
+            "missing": missing,
+            "updated_at": rec.get("updated_at"),
+        }
+    return {
+        "schema": "hemory.voiceprint_status.v1",
+        "method": vp.get("method") or "",
+        "updated_at": vp.get("updated_at"),
+        "criteria": {
+            "record_min_sec": MIN_LEARN_TOTAL_SEC,
+            "records": MIN_INDEX_RECORDS,
+            "total_sec": MIN_INDEX_SEC,
+            "match_min_sec": MIN_NAME_SEC,
+        },
+        "people": people_out,
+    }
+
+
 def norm_name(s: str) -> str:
     """이름 표기 통일 — NFC + 가운데 연속 공백 하나(앱 normName 과 같은 규칙)."""
     try:
@@ -616,6 +677,20 @@ def save_voiceprints(be, vp: dict) -> None:
         be.write_json(folder, VOICEPRINT_FILE_BY_METHOD(method), vp)
     except Exception:
         pass
+    save_voiceprint_status(be, vp)
+
+
+def save_voiceprint_status(be, vp: dict) -> bool:
+    """앱이 읽을 경량 현황(벡터 없음)을 `_state/voiceprint_status.json`에 쓴다."""
+    method = (vp or {}).get("method") or ""
+    if not method or method == "mfcc":
+        return False
+    try:
+        folder = _state_folder(be)
+        be.write_json(folder, VOICEPRINT_STATUS_FILE, voiceprint_status(vp))
+        return True
+    except Exception:
+        return False
 
 
 # ── 앱 지정(speaker_assignments)으로 색인 학습 ────────────────────
@@ -733,6 +808,8 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
     if learned:
         save_voiceprints(be, vp)
         log(f"  · 목소리 색인 갱신 {learned}건 · 사람 {(vp.get('people') or {}) and len(vp['people'])}명")
+    else:
+        save_voiceprint_status(be, vp)      # 표본 변화가 없어도 앱이 볼 현황은 최신으로
     return learned
 
 
@@ -983,9 +1060,13 @@ def main() -> int:
         log(f"목소리 색인 갱신: {n}건 · 사람 {len(vp.get('people') or {})}명 · 방법 {emb.name}")
     if args.report:
         people = (vp.get("people") or {})
+        status = voiceprint_status(vp)
         log(f"색인 방법={vp.get('method')} · 사람 {len(people)}명 · 갱신 {vp.get('updated_at')}")
         for name, rec in people.items():
-            log(f"  · {name}: 표본 {len(rec.get('samples') or {})}개 · 최근 {rec.get('updated_at')}")
+            st = status["people"].get(name) or {}
+            miss = "준비됨" if st.get("ready") else " · ".join(st.get("missing") or [])
+            log(f"  · {name}: 표본 {len(rec.get('samples') or {})}개 · {st.get('total_sec')}초 · {miss} · 최근 {rec.get('updated_at')}")
+        save_voiceprint_status(be, vp)
     return 0
 
 

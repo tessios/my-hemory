@@ -748,6 +748,69 @@ export function setSpeakerName(names = {}, label = "", name = "") {
   return next;
 }
 
+/* ── v1.9.5: 목소리 색인 표본 현황 ───────────────────────────────────
+   파이프라인이 `_state/voiceprint_status.json` 에 성문 벡터 없이 남긴 경량 현황을
+   인물·설정 화면용으로 읽는다. 자동 호명 기준은 한 녹음 10초 이상으로 등록된 표본이
+   서로 다른 녹음 2개·합계 30초 이상. 사람별 부족분을 계산해 '한 번 더 지정하면 끝'을 보여 준다. */
+export const VOICE_STATUS_CRITERIA = { record_min_sec: 10, records: 2, total_sec: 30, match_min_sec: 15 };
+
+export function voiceStatusView(status = {}) {
+  const src = status && typeof status === "object" ? status : {};
+  const cc = src.criteria && typeof src.criteria === "object" ? src.criteria : {};
+  const criteria = {
+    record_min_sec: Number(cc.record_min_sec ?? VOICE_STATUS_CRITERIA.record_min_sec) || VOICE_STATUS_CRITERIA.record_min_sec,
+    records: Number(cc.records ?? VOICE_STATUS_CRITERIA.records) || VOICE_STATUS_CRITERIA.records,
+    total_sec: Number(cc.total_sec ?? VOICE_STATUS_CRITERIA.total_sec) || VOICE_STATUS_CRITERIA.total_sec,
+    match_min_sec: Number(cc.match_min_sec ?? VOICE_STATUS_CRITERIA.match_min_sec) || VOICE_STATUS_CRITERIA.match_min_sec,
+  };
+  const map = src.people && typeof src.people === "object" ? src.people : {};
+  const rows = Object.entries(map).map(([name, p]) => {
+    const o = p && typeof p === "object" ? p : {};
+    const records = Math.max(0, Number(o.records ?? o.samples ?? 0) || 0);
+    const totalSec = Math.max(0, Number(o.total_sec ?? o.sec ?? 0) || 0);
+    const longestSec = Math.max(0, Number(o.longest_sec ?? 0) || 0);
+    const needRecords = Math.max(0, Number(o.need_records ?? Math.max(0, criteria.records - records)) || 0);
+    let needSec = Math.max(0, Number(o.need_sec ?? Math.max(0, criteria.total_sec - totalSec)) || 0);
+    const ready = o.ready != null ? !!o.ready : (records >= criteria.records && totalSec >= criteria.total_sec);
+    if (!ready && records >= criteria.records && totalSec < criteria.total_sec && needSec <= 0.05) needSec = 0.1;
+    const missing = Array.isArray(o.missing) && o.missing.length ? o.missing.map(String) : null;
+    return {
+      name: String(name || "").trim(), ready, records, totalSec, longestSec,
+      needRecords, needSec, missing,
+      updatedAt: String(o.updated_at || o.updatedAt || ""), criteria,
+    };
+  }).filter((r) => r.name);
+  rows.sort((a, b) => (Number(a.ready) - Number(b.ready)) || (b.needSec - a.needSec) || (b.totalSec - a.totalSec) || a.name.localeCompare(b.name, "ko"));
+  const ready = rows.filter((r) => r.ready);
+  const need = rows.filter((r) => !r.ready);
+  const updatedAt = String(src.updated_at || rows.reduce((m, r) => (r.updatedAt > m ? r.updatedAt : m), "") || "");
+  return { rows, ready, need, criteria, updatedAt, method: String(src.method || ""), hasData: rows.length > 0 };
+}
+
+/* "녹음 1개 · 11초 더 필요" — 표본이 찬 사람은 "자동 호명 준비됨" */
+export function voiceNeedText(row = null) {
+  if (!row) return "";
+  if (row.ready) return "자동 호명 준비됨";
+  const parts = [];
+  if (row.needRecords > 0) parts.push(`녹음 ${row.needRecords}개`);
+  if (row.needSec > 0.05) {
+    const n = Math.ceil(row.needSec * 10) / 10;
+    parts.push(`${Number.isInteger(n) ? n : n.toFixed(1)}초`);
+  }
+  let text = parts.length ? `${parts.join(" · ")} 더 필요` : "표본 부족";
+  const minRec = Number(row.criteria?.record_min_sec ?? VOICE_STATUS_CRITERIA.record_min_sec);
+  if (row.longestSec > 0 && row.longestSec < minRec) text += ` · 한 녹음 ${minRec}초 이상`;
+  return text;
+}
+
+/* "19.1초 / 30초 · 녹음 1/2개" */
+export function voiceProgressText(row = null) {
+  if (!row) return "";
+  const c = row.criteria || VOICE_STATUS_CRITERIA;
+  const sec = Math.round((row.totalSec || 0) * 10) / 10;
+  return `${sec}초 / ${Number(c.total_sec)}초 · 녹음 ${row.records}/${Number(c.records)}개`;
+}
+
 /* 예약 녹음 틱이 지금 해야 할 일: "start" | "stop" | null
    startAutoRecording/stopAutoRecording 을 직접 부르지 않고 이 판단만 테스트한다. */
 export function nextAutoAction({

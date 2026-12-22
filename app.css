@@ -604,3 +604,40 @@ body.sheet-open .auto-bar,body.sheet-open .conn-bar,body.sheet-open .del-bar,bod
 .spk-row .spk-main b{font-size:13px;font-weight:600;letter-spacing:-.01em}
 .spk-row .spk-main span{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .spk-row .spk-edit{flex:0 0 auto;font-size:11px;font-weight:600;color:var(--acc)}
+
+/* ── v1.9.5: 목소리 색인 표본 현황 ─────────────────────────── */
+#people-voice{padding:0 16px 10px}
+.voice-card{border:1px solid var(--line);border-radius:16px;background:var(--surface);padding:13px 14px;margin-bottom:4px}
+.vc-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:4px}
+.vc-head b{font-size:13px;font-weight:700;letter-spacing:-.01em}
+.vc-head span{font-size:11px;color:var(--acc)}
+.vc-desc{font-size:11.5px;line-height:1.55;color:var(--muted);margin:0 0 9px}
+.vc-desc b{color:var(--ink-2);font-weight:600}
+.vneed-list{display:flex;flex-direction:column;gap:6px}
+.vneed{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:11px;background:var(--surface-2);text-align:left}
+.vneed:active{background:rgba(255,255,255,.06)}
+.vn-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.vn-main b{font-size:12.5px;font-weight:650;letter-spacing:-.01em}
+.vn-main span{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.vn-gap{flex:0 0 auto;max-width:48%;text-align:right;font-size:10.5px;line-height:1.35;color:#e5c278;font-weight:600}
+.voice-dim{color:var(--muted-2)}
+.vbadge{display:inline-block;margin-top:3px;padding:2px 7px;border-radius:999px;background:rgba(229,194,120,.12);color:#e5c278;font-size:10px;font-weight:600;line-height:1.4}
+.vbadge.ok{background:var(--acc-dim);color:var(--acc)}
+.voice-box{border:1px solid var(--line);border-radius:13px;padding:11px 12px;margin:4px 0 12px;background:var(--surface)}
+.voice-box.ok{border-color:rgba(201,239,92,.28)}
+.vb-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.vb-head b{font-size:12.5px;font-weight:700}
+.vb-head span{font-size:10.5px;color:#e5c278;font-weight:600;text-align:right}
+.voice-box.ok .vb-head span{color:var(--acc)}
+.vb-bar{height:5px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;margin:8px 0 5px}
+.vb-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--acc-2),var(--acc))}
+.vb-num{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.vpick-list{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.vpick{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:11px;background:var(--surface-2);text-align:left}
+.vpick:active{background:rgba(255,255,255,.06)}
+.vp-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.vp-main b{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vp-main span{font-size:10.5px;color:var(--muted)}
+.vp-go{flex:0 0 auto;font-size:10.5px;font-weight:600;color:var(--acc)}
+.guide-main{border-color:rgba(201,239,92,.28);background:rgba(201,239,92,.04)}
+.guide-copy{margin:0 0 2px;padding:10px 11px;border-radius:11px;background:#0d0f10;border:1px solid var(--line);color:var(--ink-2);font:11px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;max-height:220px;overflow:auto}

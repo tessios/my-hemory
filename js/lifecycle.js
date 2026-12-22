@@ -171,3 +171,26 @@ export function queueDue({ now = 0, lastTry = 0, fails = 0, count = 0, online = 
   if (!online || !visible) return false;
   return now - (lastTry || 0) >= queueBackoff(fails);
 }
+
+/* ── v1.9.5: 상단 뒤집어 녹음 칩의 '단일 상태' 문구 ─────────────────────
+   예전에는 센서가 없으면 '탭해서 센서 연결', 마이크가 없으면 '탭해서 마이크 연결'로
+   두 단계로 쪼개져 보였다. 이제 한 번의 탭이 둘을 함께 연결하므로 칩은
+   '탭 한 번으로 연결' 하나만 보여 준다. */
+export function faceChipStatus({
+  facePref = false, flipState = "off", flipPerm = "unknown", micLive = false,
+  micDenied = false, micState = "idle", everAllowed = false,
+} = {}) {
+  if (flipState === "active") return { key: "active", label: "녹음 중", mic: "live", needsTap: false };
+  const micBlocked = micDenied || micState === "denied";
+  const sensorBlocked = flipPerm === "denied";
+  if (sensorBlocked && micBlocked) return { key: "denied", label: "권한 차단됨 · 설정에서 허용", mic: "denied", needsTap: false };
+  if (sensorBlocked) return { key: "denied", label: "센서 권한 차단됨 · 설정에서 허용", mic: micLive ? "live" : "lost", needsTap: false };
+  if (micBlocked) return { key: "denied", label: "마이크 권한 차단됨 · 설정에서 허용", mic: "denied", needsTap: false };
+  if (flipState === "unsupported") return { key: "unsupported", label: "센서 미지원", mic: micLive ? "live" : "lost", needsTap: !micLive };
+  const sensorReady = !facePref || flipState === "ready";
+  const micReady = !!micLive;
+  if (sensorReady && micReady) return { key: "ready", label: "준비됨 · 폰을 엎으면 시작", mic: "live", needsTap: false };
+  if (!facePref) return { key: "off", label: "꺼짐", mic: micReady ? "live" : "lost", needsTap: false };
+  const relabel = everAllowed || flipState === "nosignal" ? "탭 한 번으로 다시 연결" : "탭 한 번으로 연결";
+  return { key: "need-tap", label: relabel, mic: micReady ? "live" : "lost", needsTap: true };
+}

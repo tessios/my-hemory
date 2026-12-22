@@ -392,5 +392,82 @@ class TestPipelineFixes(unittest.TestCase):
         self.assertEqual(self.hp._load_failures(), {})
 
 
+class TestV195Status(unittest.TestCase):
+    """v1.9.5 — 목소리 색인 표본 부족 현황(앱 인물·설정 표시용)과 iOS 파일명 시각."""
+
+    def test_voiceprint_status_reports_gaps_without_vectors(self):
+        vp = {
+            "schema": "hemory.voiceprints.v1", "method": "sherpa", "updated_at": "2026-12-22T11:40:00+09:00",
+            "people": {
+                "김서진": {"samples": {"r1": {"v": [0.1, 0.2], "sec": 19.1}}},
+                "나동하": {"samples": {"r2": {"v": [0.1, 0.2], "sec": 7.3}}},
+                "김윤찬": {"samples": {"r3": {"v": [0.1, 0.2], "sec": 42.0}, "r4": {"v": [0.1, 0.2], "sec": 28.1}}},
+            },
+        }
+        st = hv.voiceprint_status(vp)
+        self.assertEqual(st["schema"], "hemory.voiceprint_status.v1")
+        self.assertEqual(st["criteria"]["records"], 2)
+        self.assertEqual(st["criteria"]["total_sec"], 30.0)
+        self.assertEqual(st["criteria"]["record_min_sec"], 10.0)
+        seo = st["people"]["김서진"]
+        self.assertFalse(seo["ready"])
+        self.assertEqual(seo["records"], 1)
+        self.assertEqual(seo["total_sec"], 19.1)
+        self.assertEqual(seo["need_records"], 1)
+        self.assertEqual(seo["need_sec"], 10.9)
+        self.assertTrue(st["people"]["김윤찬"]["ready"])
+        self.assertNotIn("v", seo, "앱에 보내는 현황에는 성문 벡터가 들어가면 안 된다")
+
+    def test_ios_voice_memo_filename_stamps(self):
+        import hemory_pipeline as hp
+        cases = {
+            "20261222-1130_phone": (2026, 12, 22, 11, 30, 0),
+            "Audio Recording 2026-12-22 at 11.30.45": (2026, 12, 22, 11, 30, 45),
+            "2026-12-22 09.05": (2026, 12, 22, 9, 5, 0),
+            "20261222_1600": (2026, 12, 22, 16, 0, 0),
+        }
+        for name, want in cases.items():
+            t = hp.parse_stamp(name)
+            self.assertIsNotNone(t, name)
+            self.assertEqual((t.year, t.month, t.day, t.hour, t.minute, t.second), want, name)
+        self.assertIsNone(hp.parse_stamp("녹음 001"), "날짜가 없는 음성 메모는 메타데이터/업로드 시각으로 보완한다")
+        self.assertIsNone(hp.parse_stamp("20261222-001_work"), "세 자리 꼬리(001)를 시각으로 오인하면 안 된다")
+        self.assertIsNone(hp.parse_stamp("170102030405"), "숫자 ID 를 날짜로 오인하면 안 된다")
+        pm = hp.parse_stamp("Audio Recording 2026-12-22 at 11.30.45 PM")
+        self.assertEqual((pm.hour, pm.minute, pm.second), (23, 30, 45))
+        ko = hp.parse_stamp("2026년 12월 22일 오후 11시 30분")
+        self.assertEqual((ko.hour, ko.minute), (23, 30))
+
+    def test_voice_status_boundary_29_96_and_meta_time(self):
+        import datetime as dt
+        import hemory_pipeline as hp
+        vp = {"people": {"경계": {"samples": {"a": {"v": [1], "sec": 15.0}, "b": {"v": [1], "sec": 14.96}}}}}
+        st = hv.voiceprint_status(vp)["people"]["경계"]
+        self.assertEqual(st["total_sec"], 30.0)
+        self.assertFalse(st["ready"])
+        self.assertEqual(st["need_sec"], 0.1, "반올림 30.0 이어도 원합이 30 미만이면 0.1초를 남긴다")
+        self.assertIn("0.1초 더", st["missing"])
+        t = hp._parse_meta_time("2026-12-22T02:30:00", naive_utc=True)
+        self.assertIsNotNone(t)
+        self.assertEqual(t.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M"), "2026-12-22 02:30")
+        self.assertIsNone(hp._parse_meta_time("1904-01-01T00:00:00Z"), "MP4 미설정 epoch 는 거부")
+        self.assertIsNone(hp._parse_meta_time("1970-01-01T00:00:00Z"), "Unix 0 도 거부")
+
+    def test_whisper_backend_auto_and_fallback(self):
+        import sys
+        import hemory_pipeline as hp
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": False, "module": None, "failed": False, "err": "no module"})
+            self.assertEqual(hp.whisper_backend({"asr": {"whisper_backend": "auto"}}), "faster")
+            hp._MLX.update({"checked": True, "ok": True, "module": object(), "failed": False})
+            self.assertEqual(hp.whisper_backend({"asr": {"whisper_backend": "auto"}}), "mlx" if sys.platform == "darwin" else "faster")
+            self.assertEqual(hp.whisper_backend({"asr": {"whisper_backend": "faster"}}), "faster")
+            hp._MLX["failed"] = True
+            self.assertEqual(hp.whisper_backend({"asr": {"whisper_backend": "mlx"}}), "faster", "mlx 실패 뒤에는 faster 로 고정")
+        finally:
+            hp._MLX.clear(); hp._MLX.update(old)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

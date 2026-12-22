@@ -1,4 +1,4 @@
-/* Hemory v1.9.4 — 예약 배너가 '말한 구간 확인 중' 에서 34분 동안 굳던 문제
+/* Hemory v1.9.5 — 예약 배너가 '말한 구간 확인 중' 에서 34분 동안 굳던 문제
    ─────────────────────────────────────────────────────────────
    David님 보고(2026-12-01 13:21, IMG_7477):
      "말한구간 확인이 계속 뜨는데 오류 수정해주면서 improve할거 클로드랑 찾아봐"
@@ -12,7 +12,7 @@
    실패 상한은 하루 단위로 걸렸고, 새 컨텍스트는 동기 판정으로 상한을 태웠고,
    _startCtxWatch 는 '시도했다'는 이유로 한 번 만에 꺼졌다 → 34분 동안 아무 것도 못 고쳤다.
 
-   이 파일은 v1.9.4 의 계약을 고정한다. 실행: node --test tests/v194.test.mjs
+   이 파일은 v1.9.5 의 계약을 고정한다. 실행: node --test tests/v194.test.mjs
 */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -28,13 +28,13 @@ const cssSrc = readFileSync(join(root, "app.css"), "utf8");
 const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 /* ── 버전 ─────────────────────────────────────────────────── */
-test("버전 1.9.4 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.4");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.4/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.4"/);
+test("버전 1.9.5 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
+  assert.equal(ver.version, "1.9.5");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.5/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.5"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.4/);
-  assert.match(html, /app\.css\?v=1\.9\.4/);
+  assert.match(html, /app\.js\?v=1\.9\.5/);
+  assert.match(html, /app\.css\?v=1\.9\.5/);
 });
 
 /* ── 가짜 브라우저 환경 (v193 과 같은 방식) ─────────────────── */
@@ -66,7 +66,7 @@ class FakeAudioContext {
     this.destination = { connect() {} };
     this.closed = false;
     this.allowResume = true;
-    /* v1.9.4 핵심: state 는 running 인데 currentTime 이 멈추는 상태를 만든다(frozen) */
+    /* v1.9.5 핵심: state 는 running 인데 currentTime 이 멈추는 상태를 만든다(frozen) */
     this.frozen = false;
     this._t0 = Date.now();
     this._ct = 0;

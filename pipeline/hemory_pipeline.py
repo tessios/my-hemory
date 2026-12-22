@@ -33,6 +33,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -61,6 +62,10 @@ DEADMAN_SEC = 3 * 3600             # 마지막 성공이 이보다 오래되면 
 
 class AuthError(RuntimeError):
     """OAuth 토큰이 만료·해제되어 더 이상 진행할 수 없음(재인증 필요)."""
+
+
+class AudioDecodeError(RuntimeError):
+    """오디오 자체를 풀지 못함(깨진 파일 등) — 모델/백엔드 실패와 구분한다."""
 
 
 def read_status() -> dict:
@@ -162,8 +167,12 @@ DEFAULTS = {
     "asr": {
         "engine": "auto",                   # auto | whisper | gemini
         "whisper_model": "medium",          # tiny/base/small/medium/large-v3/large-v3-turbo
+        "whisper_backend": "auto",        # auto(Apple Silicon 에서 mlx 있으면 mlx) | mlx | faster
+        "mlx_model": "",                  # 비우면 whisper_model 로 mlx-community/whisper-<model>-mlx
         "whisper_device": "cpu",
         "whisper_compute": "int8",
+        "whisper_cpu_threads": 0,          # 0 = ctranslate2 기본(성능 코어 자동). 8 은 M1 8GB 에서 오히려 느렸다(v1.9.5 실측)
+        "whisper_beam_size": 5,
         "language": "ko",
         # VAD(음성 구간 검지): 침묵 구간을 건너뛰고 실제 말한 구간만 전사한다
         "vad": {"enabled": True, "min_silence_ms": 600, "threshold": 0.5},
@@ -213,14 +222,111 @@ def slug(text: str, limit: int = 28) -> str:
     return t[:limit] or "memo"
 
 
-def parse_stamp(name: str) -> dt.datetime | None:
-    m = re.match(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})", name)
-    if not m:
-        return None
+def _valid_stamp_dt(y: int, mo: int, d: int, h: int, mi: int, s: int = 0, ampm: str = "") -> dt.datetime | None:
+    """파일명에서 읽은 날짜·시간 검증 — 연도 범위와 AM/PM 을 반영한다."""
     try:
-        return dt.datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]))
-    except ValueError:
+        if not (2015 <= y <= dt.datetime.now().year + 1):
+            return None
+        ap = (ampm or "").strip().lower()
+        if ap in ("pm", "오후") and h < 12:
+            h += 12
+        elif ap in ("am", "오전") and h == 12:
+            h = 0
+        if not (0 <= h <= 23 and 0 <= mi <= 59 and 0 <= s <= 59):
+            return None
+        return dt.datetime(y, mo, d, h, mi, s)
+    except (ValueError, TypeError):
         return None
+
+
+def parse_stamp(name: str) -> dt.datetime | None:
+    """파일 이름에서 녹음 시작 시각을 읽는다.
+
+    · Hemory 웹/앱: `20261222-1130_work_abc123`
+    · iOS 단축어·파일 저장 기본 이름: `Audio Recording 2026-12-22 at 11.30.45`
+    · 사용자 지정 이름: `2026-12-22 11.30 PM`, `2026-12-22_11-30`, `20261222_1130`
+    · Apple 음성 메모 공유 이름: `녹음 001`(날짜 없음) → 오디오 메타데이터/업로드 시각으로 보완
+    숫자 경계와 일관된 구분자를 요구해 `20261222-001`·`170102030405` 같은 조각을 날짜로 오인하지 않는다.
+    """
+    s = str(name or "")
+    # 1) 구분자 있는 날짜 + 시각(AM/PM·오전/오후 허용) — `2026-12-22 at 11.30.45` / `2026-12-22_11-30`
+    pat_date = re.compile(
+        r"(?<!\d)(\d{4})[-./](\d{2})[-./](\d{2})[ _T]+"
+        r"(?:(AM|PM|오전|오후)[ _]*)?(?:at[ _]+)?"
+        r"(\d{1,2})[.:-](\d{2})(?:[.:-](\d{2}))?"
+        r"(?:[ _]*(AM|PM|오전|오후))?(?!\d)", re.I)
+    for m in pat_date.finditer(s):
+        t = _valid_stamp_dt(int(m[1]), int(m[2]), int(m[3]), int(m[5]), int(m[6]),
+                            int(m[7]) if m[7] else 0, m[4] or m[8] or "")
+        if t:
+            return t
+    # 2) 압축 날짜 — `20261222-1130_work` / `20261222_1600` (하이픈/밑줄 필수, 시간 4자리)
+    pat_compact = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})[-_](\d{2})(\d{2})(?:[-_](\d{2}))?(?!\d)")
+    for m in pat_compact.finditer(s):
+        t = _valid_stamp_dt(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6]) if m[6] else 0)
+        if t:
+            return t
+    # 3) 한국어 — `2026년 12월 22일 오후 11시 30분`
+    pat_ko = re.compile(r"(?<!\d)(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일\s*(오전|오후)?\s*(\d{1,2})시\s*(\d{1,2})분")
+    for m in pat_ko.finditer(s):
+        t = _valid_stamp_dt(int(m[1]), int(m[2]), int(m[3]), int(m[5]), int(m[6]), 0, m[4] or "")
+        if t:
+            return t
+    return None
+
+
+def _parse_meta_time(value: str, naive_utc: bool = False) -> dt.datetime | None:
+    """오디오 메타데이터의 시각 문자열 → 로컬 시각 datetime."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    s2 = s.replace("Z", "+00:00")
+    if re.search(r"[+-]\d{4}\s*$", s2):
+        s2 = s2[:-5] + s2[-5:-2] + ":" + s2[-2:]
+    for cand in (s2, s2.replace(" ", "T")):
+        try:
+            d = dt.datetime.fromisoformat(cand)
+        except Exception:
+            continue
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc if naive_utc else None)
+            if d.tzinfo is None:
+                d = d.astimezone()
+        t = d.astimezone()
+        if dt.datetime(2015, 1, 1, tzinfo=t.tzinfo) <= t <= (dt.datetime.now().astimezone() + dt.timedelta(days=1)):
+            return t
+    return None
+
+
+def audio_recorded_at(data: bytes, name: str = "audio.m4a") -> dt.datetime | None:
+    """오디오 컨테이너(m4a etc.)의 생성 시각 — iOS 음성 메모·단축어 파일의 시작 시각 근거.
+
+    Drive createdTime 은 **업로드 시각**(녹음이 끝난 뒤)이라 시작 시각과 다를 수 있다.
+    AVFoundation 이 m4a 에 남기는 creation_time/com.apple.quicktime.creationdate 를 먼저
+    읽고, 없으면 None 을 돌려 호출부가 다음 근거(파일명/업로드 시각)로 넘어가게 한다.
+    """
+    import tempfile
+    try:
+        import av  # type: ignore
+    except Exception:
+        return None
+    suffix = Path(name).suffix.lower()
+    if not suffix or len(suffix) > 8:
+        suffix = ".m4a"
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as fh:
+            fh.write(data)
+            fh.flush()
+            with av.open(fh.name) as container:
+                md = {str(k).lower(): v for k, v in (container.metadata or {}).items()}
+        for key in ("com.apple.quicktime.creationdate", "creation_time", "date", "©day"):
+            # MP4 creation_time 은 UTC naive 인 경우가 많고, quicktime creationdate 는 보통 오프셋을 포함한다.
+            t = _parse_meta_time(md.get(key), naive_utc=(key == "creation_time"))
+            if t:
+                return t
+    except Exception:
+        return None
+    return None
 
 
 def now_local() -> dt.datetime:
@@ -504,19 +610,92 @@ def folder_of(be, name: str):
 
 # ─────────────────────────────────────────── 전사 엔진
 _WHISPER: dict = {}
+_MLX: dict = {"checked": False, "ok": False, "module": None, "failed": False, "fails": 0, "err": ""}
+
+
+def _mlx_spec() -> dict:
+    """mlx-whisper 설치 여부를 한 번만 확인한다(Apple Silicon 가속 경로, v1.9.5)."""
+    if not _MLX.get("checked"):
+        _MLX["checked"] = True
+        try:
+            import mlx_whisper  # type: ignore
+            _MLX["module"] = mlx_whisper
+            _MLX["ok"] = True
+        except Exception as e:  # noqa: BLE001
+            _MLX["err"] = f"{type(e).__name__}: {str(e)[:100]}"
+            _MLX["ok"] = False
+    return _MLX
+
+
+_MLX_REPOS = {
+    "tiny": "mlx-community/whisper-tiny-mlx",
+    "base": "mlx-community/whisper-base-mlx",
+    "small": "mlx-community/whisper-small-mlx",
+    "medium": "mlx-community/whisper-medium-mlx",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
+    "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+}
+
+
+def _mlx_repo(cfg: dict) -> str:
+    a = cfg.get("asr") or {}
+    if a.get("mlx_model"):
+        return str(a["mlx_model"])
+    m = str(a.get("whisper_model") or "medium")
+    return _MLX_REPOS.get(m, f"mlx-community/whisper-{m}-mlx")
+
+
+def whisper_backend(cfg: dict) -> str:
+    """지금 환경에서 실제로 쓸 whisper 백엔드 — mlx | faster.
+
+    `whisper_backend: auto` 는 macOS arm64 + mlx-whisper 가 있을 때만 mlx, 아니면 기존
+    faster-whisper(CPU int8)로 간다. mlx 가 연속 실패하면 프로세스 수명 동안 faster 로 고정한다.
+    """
+    a = cfg.get("asr") or {}
+    want = str(a.get("whisper_backend") or "auto").lower()
+    if want not in ("auto", "mlx", "faster"):
+        want = "auto"
+    if _MLX.get("failed"):
+        return "faster"
+    if want == "faster":
+        return "faster"
+    if _mlx_spec().get("ok") and sys.platform == "darwin" and platform.machine() == "arm64":
+        return "mlx"
+    return "faster"
+
 
 
 def _whisper_model(cfg: dict):
-    """faster-whisper 모델을 한 번만 로드해 재사용한다(상주 감시에서 재로드 비용 제거)."""
+    """faster-whisper 모델을 한 번만 로드해 재사용한다(상주 감시에서 재로드 비용 제거).
+
+    v1.9.5: mps 같은 experimental device 를 설정해도 로드에 실패하면 **cpu/int8 로 안전 폴백**한다.
+    상주 감시가 죽거나 한 파일이 영원히 막히는 일을 막기 위해서다.
+    """
     _patch_pyav_compat()
     from faster_whisper import WhisperModel  # type: ignore
 
     a = cfg["asr"]
     global _WHISPER
-    key = (a["whisper_model"], a["whisper_device"], a["whisper_compute"])
+    threads = int(a.get("whisper_cpu_threads") or 0)
+    key = (a["whisper_model"], a["whisper_device"], a["whisper_compute"], threads)
     if _WHISPER.get("key") != key:
-        log(f"  · whisper 모델 로드: {a['whisper_model']}")
-        _WHISPER["model"] = WhisperModel(a["whisper_model"], device=a["whisper_device"], compute_type=a["whisper_compute"])
+        req_device = a.get("whisper_device") or "cpu"
+        req_compute = a.get("whisper_compute") or "int8"
+        kwargs = {}
+        if threads > 0:
+            kwargs["cpu_threads"] = threads
+        log(f"  · whisper 모델 로드: {a['whisper_model']} · {req_device}/{req_compute}")
+        try:
+            model = WhisperModel(a["whisper_model"], device=req_device, compute_type=req_compute, **kwargs)
+            eff = (req_device, req_compute)
+        except Exception as e:  # noqa: BLE001
+            if req_device == "cpu" and req_compute == "int8":
+                raise
+            log(f"  ! whisper {req_device}/{req_compute} 로드 실패({type(e).__name__}: {str(e)[:120]}) → cpu/int8 폴백")
+            model = WhisperModel(a["whisper_model"], device="cpu", compute_type="int8", **kwargs)
+            eff = ("cpu", "int8")
+        _WHISPER["model"] = model
+        _WHISPER["effective"] = {"device": eff[0], "compute_type": eff[1], "cpu_threads": threads or None}
         _WHISPER["key"] = key
     return _WHISPER["model"]
 
@@ -541,8 +720,93 @@ def _patch_pyav_compat() -> None:
     av.open = _open_compat  # type: ignore[assignment]
 
 
+def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
+    """mlx-whisper(MPS/Apple MLX)로 전사한다 — M1 실측 medium 45초 8.2초 vs CPU int8 14.4초(v1.9.5)."""
+    import tempfile
+    spec = _mlx_spec()
+    mod = spec.get("module")
+    if not mod:
+        raise RuntimeError("mlx-whisper 가 설치되어 있지 않습니다")
+    from faster_whisper import decode_audio  # PyAV 로 16kHz mono float32 로 푼다
+    tmp = None
+    try:
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            suffix = Path(name).suffix.lower()
+            if not suffix or len(suffix) > 8:
+                suffix = ".m4a"
+            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=True)
+            tmp.write(path_or_bytes)
+            tmp.flush()
+            src = tmp.name
+        else:
+            src = str(path_or_bytes)
+        try:
+            audio = decode_audio(src, sampling_rate=16000)
+        except Exception as e:  # noqa: BLE001
+            raise AudioDecodeError(f"{type(e).__name__}: {str(e)[:160]}") from e
+        a = cfg["asr"]
+        repo = _mlx_repo(cfg)
+        vad_cfg = a.get("vad") or {}
+        vad_on = bool(vad_cfg.get("enabled", True))
+        vad_mode = "off"
+        if vad_on:
+            # mlx-whisper 에는 VAD 필터가 없어, 무음 파일이 환각 문장을 만들지 않도록
+            # 먼저 Silero VAD 로 '말이 한 구간이라도 있는지'만 본다(타임스탬프는 원본 그대로 유지).
+            try:
+                from faster_whisper.vad import VadOptions, get_speech_timestamps
+                vo = VadOptions(min_silence_duration_ms=int(vad_cfg.get("min_silence_ms", 600)),
+                                threshold=float(vad_cfg.get("threshold", 0.5)))
+                speech = get_speech_timestamps(audio, vo, sampling_rate=16000)
+                if not speech:
+                    return {"segments": [], "language": a.get("language") or "ko",
+                            "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "gate"}}
+                vad_mode = "gate"
+            except Exception as e:  # noqa: BLE001
+                log(f"  · mlx VAD 게이트 건너뜀: {type(e).__name__}: {str(e)[:100]}")
+        res = mod.transcribe(
+            audio,
+            path_or_hf_repo=repo,
+            language=a.get("language") or None,
+            condition_on_previous_text=False,
+            word_timestamps=False,
+            no_speech_threshold=0.6,
+            logprob_threshold=-1.0,
+        )
+        segs = []
+        for s in (res.get("segments") or []):
+            text = str(s.get("text") or "").strip()
+            if not text:
+                continue
+            start = round(float(s.get("start") or 0.0), 2)
+            end = round(float(s.get("end") or start), 2)
+            segs.append({"i": len(segs), "start": start, "end": end, "speaker": "", "text": text})
+        return {"segments": segs, "language": res.get("language") or a.get("language") or "ko",
+                "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": vad_mode}}
+    finally:
+        if tmp is not None:
+            tmp.close()
+
+
 def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
     _patch_pyav_compat()
+    if whisper_backend(cfg) == "mlx":
+        try:
+            res = transcribe_mlx(path_or_bytes, cfg, name)
+            _MLX["fails"] = 0
+            return res
+        except AudioDecodeError:
+            raise                                  # 깨진 파일은 백엔드 책임이 아니다 — MLX 를 끄지 않는다
+        except Exception as e:  # noqa: BLE001
+            _MLX["fails"] = int(_MLX.get("fails") or 0) + 1
+            log(f"  ! mlx-whisper 실패({type(e).__name__}: {str(e)[:140]}) → 이 파일은 faster-whisper(CPU) 로 폴백")
+            if _MLX["fails"] >= 2:
+                _MLX["failed"] = True
+                log("  ! mlx-whisper 2회 연속 실패 → 이 프로세스에서는 faster-whisper CPU int8 로 고정")
+            try:
+                import mlx.core as mx  # type: ignore
+                mx.clear_cache()
+            except Exception:
+                pass
     try:
         model = _whisper_model(cfg)
     except ImportError:
@@ -557,31 +821,40 @@ def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
         if vad_cfg.get("threshold") is not None:
             vad_params["threshold"] = float(vad_cfg["threshold"])
     if isinstance(path_or_bytes, (bytes, bytearray)):
-        tmp = STATE_DIR / "tmp" / name
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(path_or_bytes)
-        src = str(tmp)
+        import tempfile
+        suffix = Path(name).suffix.lower()
+        if not suffix or len(suffix) > 8:
+            suffix = ".m4a"
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=True)
+        tmp.write(path_or_bytes)
+        tmp.flush()
+        src = tmp.name
     else:
+        tmp = None
         src = str(path_or_bytes)
-
-    segments, info = model.transcribe(
-        src,
-        language=a.get("language") or None,
-        vad_filter=vad_on,
-        vad_parameters=vad_params,
-        beam_size=5,
-        condition_on_previous_text=False,
-    )
-    segs = []
-    for i, s in enumerate(segments):
-        text = (s.text or "").strip()
-        if not text:
-            continue
-        segs.append({"i": len(segs), "start": round(float(s.start), 2), "end": round(float(s.end), 2),
-                     "speaker": "", "text": text})
-    return {"segments": segs, "language": getattr(info, "language", None) or a.get("language") or "ko",
-            "engine": {"asr": f"faster-whisper/{a['whisper_model']}", "device": a["whisper_device"],
-                       "vad": vad_on}}
+    try:
+        segments, info = model.transcribe(
+            src,
+            language=a.get("language") or None,
+            vad_filter=vad_on,
+            vad_parameters=vad_params,
+            beam_size=int(a.get("whisper_beam_size") or 5),
+            condition_on_previous_text=False,
+        )
+        segs = []
+        for i, s in enumerate(segments):
+            text = (s.text or "").strip()
+            if not text:
+                continue
+            segs.append({"i": len(segs), "start": round(float(s.start), 2), "end": round(float(s.end), 2),
+                         "speaker": "", "text": text})
+        eff = _WHISPER.get("effective") or {"device": a["whisper_device"], "compute_type": a["whisper_compute"]}
+        return {"segments": segs, "language": getattr(info, "language", None) or a.get("language") or "ko",
+                "engine": {"asr": f"faster-whisper/{a['whisper_model']}", "device": eff.get("device", a["whisper_device"]),
+                           "compute_type": eff.get("compute_type", a["whisper_compute"]), "vad": vad_on}}
+    finally:
+        if tmp is not None:
+            tmp.close()
 
 
 def gemini_generate(parts: list, cfg: dict, json_mode: bool = False, model: str | None = None) -> str:
@@ -957,7 +1230,9 @@ def _apply_voice(segs: list[dict], data: bytes, item: dict, cfg: dict) -> str:
 def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = False) -> str | None:
     name = item["name"]
     _AUTO_NAMES.clear()          # 앞 파일의 자동 이름이 이 녹음에 붙지 않게(클로드 검토 B3)
-    started = parse_stamp(item["base"]) or item["created"].astimezone()
+    stamped = parse_stamp(item["base"])
+    started = stamped or item["created"].astimezone()
+    time_source = "filename" if stamped else "upload_time"
     month = be.month_folder(started)
     if be.has_json(month, item["base"]) and not force:
         if not dry:
@@ -972,6 +1247,21 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
 
     log(f"  · 읽는 중: {name} ({item['size']/1e6:.1f}MB)")
     data = be.read_bytes(item)
+    # 스탬프가 없으면 전사 전에 오디오 메타데이터로 월을 먼저 확정하고 중복 스킵을 다시 본다.
+    # (업로드 시각 기준 월로 먼저 스킵하면 과거 월 음성 메모를 중복 전사하거나 기존 JSON 을 덮을 수 있다)
+    meta_at = None
+    if not stamped:
+        meta_at = audio_recorded_at(data, name)
+        if meta_at:
+            started, time_source = meta_at, "audio_metadata"
+            new_month = be.month_folder(started)
+            if new_month != month:
+                month = new_month
+                if be.has_json(month, item["base"]) and not force:
+                    note = _tidy_duplicate(be, item, cfg, month)
+                    if note:
+                        log(f"  · 이미 전사된 파일(메타 시각 기준): {name} → {note}")
+                    return None
     engine = pick_engine(cfg)
     if engine == "mock":
         log("  · [MOCK] 가짜 전사 (로직 검증용)")
@@ -980,7 +1270,7 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
             {"i": 1, "start": 6.0, "end": 11.4, "speaker": "화자 2", "text": "JSON 생성과 폴더 이동이 정상인지 확인합니다."},
         ], "language": "ko", "engine": {"asr": "mock"}}
     elif engine == "whisper":
-        log("  · 전사: faster-whisper")
+        log(f"  · 전사: {whisper_backend(cfg)}-whisper" + (f" · {_mlx_repo(cfg)}" if whisper_backend(cfg) == "mlx" else ""))
         info = transcribe_whisper(data, cfg, name)
     else:
         log("  · 전사: gemini")
@@ -1000,6 +1290,23 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
         except Exception as e:
             log(f"  · 문장이 없습니다. 건너뜀 (이동 실패: {e})")
         return None
+
+    # ── iOS 음성 메모·단축어 파일의 시작 시각 보완(v1.9.5) ─────────────
+    #   파일명에 스탬프가 없으면(예: `녹음 001.m4a`, `Audio Recording 2026-12-22 at 11.30.45.m4a`)
+    #   ① 오디오 컨테이너의 생성 시각 → ② 인박스 파일이면 업로드(끝) 시각 − 길이 → ③ 업로드 시각.
+    if not stamped and time_source != "audio_metadata":
+        dur_sec = max([float(s.get("end") or s.get("start") or 0) for s in segs], default=0.0)
+        if item.get("from_inbox") and dur_sec > 0:
+            started = (item["created"].astimezone() - dt.timedelta(seconds=dur_sec))
+            time_source = "inbox_end_minus_duration"
+        new_month = be.month_folder(started)
+        if new_month != month:
+            month = new_month
+            if be.has_json(month, item["base"]) and not force:
+                note = _tidy_duplicate(be, item, cfg, month)
+                if note:
+                    log(f"  · 이미 전사된 파일(길이 보정 월): {name} → {note}")
+                return None
 
     # ── 목소리 색인으로 화자 나누기·이름 붙이기 (2026-11-29)
     #   색인에 등록된 목소리와 닮으면 실제 이름을, 아니면 화자 1·2… 로 나눈다.
@@ -1037,6 +1344,7 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
         type_hint = m.group(1)
 
     rec = build_record(item, segs, info, summary, diar, type_hint, started, len(data))
+    rec["started_at_source"] = time_source
     prev = None
     try:
         prev = be.existing_json(month, item["base"])
@@ -1448,14 +1756,27 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
     _install_stop_handlers()
     log(f"상주 감시 시작 · {interval}초 간격 · 엔진={pick_engine(cfg)} · pid={os.getpid()}")
     if pick_engine(cfg) == "whisper":
-        try:
-            _whisper_model(cfg)
-            log("  · whisper 준비 완료(이후 회차는 재로드 없음)")
-        except Exception as e:
-            log(f"! whisper 모델 로드 실패: {e}")
+        if whisper_backend(cfg) == "mlx":
+            log(f"  · whisper 준비 완료 · mlx-whisper({_mlx_repo(cfg)}) — 첫 전사 때 모델을 읽습니다")
+        else:
+            try:
+                _whisper_model(cfg)
+                log("  · whisper 준비 완료(이후 회차는 재로드 없음)")
+            except Exception as e:
+                log(f"! whisper 모델 로드 실패: {e}")
     write_status(watch_pid=os.getpid(),
                  watch_started_at=now_local().isoformat(timespec="seconds"),
                  watch_interval_sec=interval)
+    # 앱 인물 화면이 읽을 목소리 색인 현황을 시작할 때 한 번 써 둔다(앱에 상태 파일이 없으면 표시가 비어 보임)
+    try:
+        vcfg0 = cfg.get("voice") or {}
+        if vcfg0.get("enabled", True):
+            from hemory_voice import Embedder, load_voiceprints, save_voiceprint_status
+            emb0 = Embedder(vcfg0.get("method") or "auto")
+            be0 = make_backend(cfg)
+            save_voiceprint_status(be0, load_voiceprints(be0, emb0.name))
+    except Exception as e:  # noqa: BLE001
+        log(f"  ! 목소리 색인 현황 쓰기 건너뜀: {e}")
     last_beat = 0.0
     last_resum = time.time()          # 시작 직후엔 몰아서 하지 않는다(전사 우선)
     last_voice = time.time()          # v1.8.5: 목소리 색인 학습 타이머 초기화(초기화가 없어 매 회차 UnboundLocalError)
@@ -1490,11 +1811,12 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
             v_every = float(vcfg.get("harvest_every_sec", 600) or 600)
             if vcfg.get("enabled", True) and now - last_voice >= v_every:
                 last_voice = now
-                from hemory_voice import Embedder, learn_from_assignments, load_voiceprints
+                from hemory_voice import Embedder, learn_from_assignments, load_voiceprints, save_voiceprint_status
                 emb = Embedder(vcfg.get("method") or "auto")
                 be3 = make_backend(cfg)
                 vp3 = load_voiceprints(be3, emb.name)
                 n3 = learn_from_assignments(be3, cfg, emb, vp3)
+                save_voiceprint_status(be3, vp3)
                 if n3:
                     log(f"· 목소리 색인 학습 {n3}건 · 사람 {len(vp3.get('people') or {})}명")
         except Exception as e:  # noqa: BLE001
