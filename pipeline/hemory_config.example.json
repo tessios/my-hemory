@@ -42,6 +42,26 @@
   },
   "gemini_cli": "gemini",
   "max_minutes": 180,
+  "icloud": {
+    "enabled": true,
+    "dirs": [
+      "~/Library/Mobile Documents/com~apple~CloudDocs/hemory",
+      "~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/hemory"
+    ],
+    "min_age_sec": 15,
+    "stable_sec": 15,
+    "download_retry_sec": 60,
+    "delete_after_verify": true
+  },
+  "split": {
+    "enabled": true,
+    "part_sec": 1800,
+    "threshold_sec": 1860,
+    "min_tail_sec": 5,
+    "ffmpeg": ""
+  },
+  "_comment_icloud": "iCloud Drive 의 hemory 폴더(아이폰 단축어)를 Drive _inbox 로 올리고 id·크기·md5 검증 뒤에만 iCloud 임시본을 지운다. 폴더가 없으면 아무 일도 하지 않는다.",
+  "_comment_split": "31분(1860초) 초과 녹음은 ffmpeg 로 30분(1800초) 조각(YYYYMMDD-HHMMSS_memo_partN)으로 나눈다. ffmpeg 경로는 비우면 자동 탐색.",
   "_comment_summary": "무료 티어는 모델당 하루 20회다 — fallback_models 를 서로 다른 모델로 두고, 호출마다 시작 모델을 돌려 쓴다.",
   "_comment_diarization": "화자 추정은 호출을 한 번 더 쓴다(무료 티어에서 요약과 쿼터를 나눠 씀). 필요할 때만 gemini 로."
 }

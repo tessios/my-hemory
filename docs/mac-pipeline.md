@@ -277,3 +277,55 @@ python3 pipeline/test_voice.py                  # 단위 테스트 37건
 - 1,801초 녹음 → 클러스터 1 · 1,205초 → 3 · 1,203초 → 3 · 1,184초 → 1
 - 380문장 기록에 `_apply_voice` 적용: `sherpa · 클러스터 4개`, 문장별 화자가 번갈아 붙음(0.3초)
 - 같은 사람 10초 창 유사도 0.51~0.88(평균 0.69), 다른 녹음끼리 0.45~0.69 → 임계값 근거
+
+## 10. iCloud Drive 임시 우체통(hemory) 자동 수거 — v1.9.6 (2026-12-22)
+
+아이폰 단축어가 iCloud Drive의 `hemory` 폴더에 녹음을 저장하면, 집 맥 상주 파이프라인(15초 주기)이 훑어 Google Drive `Hemory-개인녹음/_inbox` 로 올리고, **업로드 결과를 이중 검증한 뒤에만** iCloud 임시본을 지운다(아이폰·iCloud 에서도 비워짐).
+
+### 감시 경로 (실제로 존재하는 폴더만)
+1. `~/Library/Mobile Documents/com~apple~CloudDocs/hemory` — iCloud Drive 루트의 `hemory` (아이폰 파일앱에서 만든 폴더)
+2. `~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/hemory` — Shortcuts 앱 컨테이너의 `hemory` (단축어가 `Shortcuts/hemory` 에 저장한 경우)
+
+> 폴더가 없으면 **아무 일도 하지 않는다**(폴더를 자동으로 만들지 않음). `icloud.enabled`·`icloud.dirs` 로 바꾼다.
+> ⚠️ 2026-12-22 집 맥 실측: 맥 iCloud 계정은 `korea.sophia.kim@icloud.com`(Kim Seojin)이고 남은 저장 공간 ~10KB, `com~apple~CloudDocs` 에는 `Downloads` 뿐 — 사용자 아이폰의 iCloud(715MB 여유)와 **다른 계정**이라 아이폰의 `hemory` 폴더가 맥으로 내려오지 않는다. 같은 계정이거나(공유 폴더로 받는 등) 맥 iCloud Drive 에 `hemory` 가 실제로 보일 때만 켤 것.
+
+### 하는 일 (15초 틱마다)
+1. `.icloud` 플레이스홀더·미다운로드(dataless) 파일은 건드리지 않고 `brctl download <path>` 만 걸고 다음 틱에 처리(재요청 60초 간격).
+2. 숨김파일(`.*`)·미지원 확장자 무시. 지원: `.m4a .mp3 .wav .caf .aac .mp4 .ogg .flac .webm`
+3. 파일 크기·수정 시각이 **15초 이상 그대로**인 파일만 수거(`icloud.min_age_sec`·`icloud.stable_sec`). 크기·mtime 이 바뀌면 관찰을 리셋(쓰는 중 파일 보호).
+4. Google Drive `_inbox` 업로드 → 그 파일 메타를 다시 조회해 **`id` 존재 + `size == 로컬 size` (+ `md5Checksum` 이 있으면 md5 까지)** 통과할 때만 삭제 진행.
+   · 실패(크기·md5 불일치, id 없음, 오류) → 방금 올린 불완전 사본만 드라이브 휴지통으로 치우고 **iCloud 원본은 절대 지우지 않는다** → 다음 틱 재시도.
+5. 같은 이름·같은 md5(size 도 같음) 파일이 이미 `_inbox`·월 폴더에 있으면 다시 올리지 않고(중복) 검증 통과로 보아 iCloud 임시본만 삭제. 이름이 같고 내용이 다르면 `이름-<md5 6자>` 로 올려 기존 파일을 덮지 않는다.
+6. 삭제 직전 크기·mtime 이 그대로인지 다시 보고, 설정한 iCloud 폴더의 **바로 그 파일 하나만** `unlink` → iCloud·아이폰에서도 사라진다(아이폰 음성 메모 원본과 Google Drive 사본은 안전).
+7. 다음 회차(보통 15~30초 뒤)에 평소대로 `_inbox` 전사가 이어지고, 31분을 넘으면 아래 11번 30분 분할로 들어간다.
+
+설정(`~/.config/hemory/config.json`):
+```json
+"icloud": {
+  "enabled": true,
+  "dirs": ["~/Library/Mobile Documents/com~apple~CloudDocs/hemory",
+           "~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/hemory"],
+  "min_age_sec": 15, "stable_sec": 15, "download_retry_sec": 60, "delete_after_verify": true
+}
+```
+- `delete_after_verify: false` → 업로드만 하고 iCloud 원본은 남긴다(시험용).
+- 상태: `~/.config/hemory/status.json` 의 `icloud_last_pick_at`·`icloud_last_stats`.
+- 로그(`~/Library/Logs/hemory-pipeline.log`): `iCloud 수거 업로드 완료: …` / `iCloud 임시본 삭제 완료: …` / `iCloud 수거 검증 실패 — 원본 유지, 다음 틱 재시도: …`
+
+## 11. 긴 녹음 30분 단위 자동 분할 — v1.9.6
+
+음성 메모처럼 통파일 1개(> 31분)로 올라온 오디오를 30분(1800초) 조각으로 나눠, 조각마다 전사·요약·타임라인 카드를 따로 만든다.
+
+- **기준**: 길이 > `split.threshold_sec`(기본 1860초 = 31분) → 1800초 조각. 30분 이하는 통파일 1개 그대로.
+- **조각 이름**: 원본 시작 시각 기준 `YYYYMMDD-HHMMSS_memo_partN.m4a` (예: 11:30:45 시작 1시간 → `20261222-113045_memo_part1.m4a`, `20261222-120045_memo_part2.m4a`).
+  · `parse_stamp` 가 초까지 붙은 압축 시각(`20261222-113045`)을 읽도록 확장 → 조각마다 타임라인 30분 칸에 정확한 시작 시각이 찍힌다.
+  · 원본 시작 시각 순서: 오디오 메타데이터(`creationdate`/`creation_time`) → 파일명 스탬프 → 업로드 시각 − 전체 길이 → 업로드 시각.
+- **5초 미만 끝자투리**: 버리지 않고 직전 조각 끝을 몇 초 당겨 마지막 조각이 정확히 5초가 되게 한다(예: 3601초 → 1800+1796+5). 내용 유실 없고 30분 초과 조각도 없다.
+- **ffmpeg 탐색**: `split.ffmpeg` → `PATH` → `~/hemory-pipeline/bin/ffmpeg` → `~/pickle-tools/bin/ffmpeg` → `/opt/homebrew|/usr/local|/usr/bin` → `imageio-ffmpeg` 번들 → `~/robotics-env` 번들.
+  - 스트림 복사 우선: `ffmpeg -ss S -i IN -t D -vn -map 0:a:0 -c:a copy -avoid_negative_ts make_zero [-movflags +faststart] OUT`
+  - 조각 존재·길이(오차 1.5초) 검증 실패 시에만 재인코딩: `-vn -map 0:a:0 -c:a aac -b:a 128k -movflags +faststart OUT.m4a`
+  - 실패하면 원본 그대로 두고 `TransientError` → 다음 회차 재시도(실패 횟수로 휴지통에 보내지 않음). ffmpeg 가 없으면 분할을 건너뛰고 통파일로 처리.
+- **저장**: 조각은 원래 월 폴더(`YYYY-MM/`)에 오디오+JSON 으로 저장되고 JSON 의 `split` 에 `{part, parts, source_name, part_start, part_end, mode}` 가 남는다. 모든 조각이 저장된 뒤에만 원본을 `_trash` 로 옮긴다(드라이브 휴지통 30일 복원). 임시 분할 폴더(`/tmp/hemory-split-*`)는 즉시 삭제.
+- **설정**: `"split": {"enabled": true, "part_sec": 1800, "threshold_sec": 1860, "min_tail_sec": 5, "ffmpeg": ""}`
+- **집 맥 설치 메모**: Homebrew·시스템 ffmpeg 가 없다 → `~/robotics-env/.../imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0` 을 `~/hemory-pipeline/bin/ffmpeg` 로 복사해 쓴다(자동 탐색 대상).
+- **테스트**: `python3 pipeline/test_icloud_split.py` 24건 + `python3 pipeline/test_voice.py` 41건 = 65건.

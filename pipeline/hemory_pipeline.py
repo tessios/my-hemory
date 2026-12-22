@@ -38,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -62,6 +63,10 @@ DEADMAN_SEC = 3 * 3600             # 마지막 성공이 이보다 오래되면 
 
 class AuthError(RuntimeError):
     """OAuth 토큰이 만료·해제되어 더 이상 진행할 수 없음(재인증 필요)."""
+
+
+class TransientError(RuntimeError):
+    """일시 오류(분할 검증 실패 등) — 실패 횟수를 늘려 휴지통으로 보내지 않고 다음 회차에 다시 시도한다."""
 
 
 class AudioDecodeError(RuntimeError):
@@ -186,6 +191,28 @@ DEFAULTS = {
     },
     "gemini_cli": "gemini",
     "max_minutes": 180,
+    # iCloud Drive 임시 우체통(아이폰 단축어) — v1.9.6
+    #   사용자가 만든 `iCloud Drive/hemory` 폴더(와 Shortcuts 앱의 hemory)를 훑어 Drive `_inbox` 로 올리고,
+    #   업로드 결과를 이중 검증한 뒤에만 iCloud 임시본을 지운다. 폴더가 없으면 아무 일도 하지 않는다.
+    "icloud": {
+        "enabled": True,
+        "dirs": [
+            "~/Library/Mobile Documents/com~apple~CloudDocs/hemory",
+            "~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/hemory",
+        ],
+        "min_age_sec": 15,            # 파일을 마지막으로 쓴 뒤 이만큼 지나야 수거
+        "stable_sec": 15,             # 크기·수정 시각이 이만큼 그대로여야 수거(쓰는 중 파일 보호)
+        "download_retry_sec": 60,     # .icloud 플레이스홀더에 brctl download 다시 걸기 전 대기
+        "delete_after_verify": True,  # 검증(업로드 id·크기·md5) 통과한 iCloud 임시본만 삭제
+    },
+    # 긴 녹음 30분 단위 자동 분할 — v1.9.6
+    "split": {
+        "enabled": True,
+        "part_sec": 1800,             # 조각 길이 30분
+        "threshold_sec": 1860,        # 이보다 길면(31분 이상) 분할
+        "min_tail_sec": 5,            # 5초 미만 끝자투리는 직전 조각에서 몇 초 떼어 안전 처리
+        "ffmpeg": "",                 # 비우면 자동 탐색(hemory-pipeline/bin/ffmpeg, PATH, imageio-ffmpeg 번들…)
+    },
 }
 
 
@@ -242,7 +269,7 @@ def _valid_stamp_dt(y: int, mo: int, d: int, h: int, mi: int, s: int = 0, ampm: 
 def parse_stamp(name: str) -> dt.datetime | None:
     """파일 이름에서 녹음 시작 시각을 읽는다.
 
-    · Hemory 웹/앱: `20261222-1130_work_abc123`
+    · Hemory 웹/앱: `20261222-1130_work_abc123`, 30분 분할 조각: `20261222-113045_memo_part1` (초까지)
     · iOS 단축어·파일 저장 기본 이름: `Audio Recording 2026-12-22 at 11.30.45`
     · 사용자 지정 이름: `2026-12-22 11.30 PM`, `2026-12-22_11-30`, `20261222_1130`
     · Apple 음성 메모 공유 이름: `녹음 001`(날짜 없음) → 오디오 메타데이터/업로드 시각으로 보완
@@ -260,8 +287,9 @@ def parse_stamp(name: str) -> dt.datetime | None:
                             int(m[7]) if m[7] else 0, m[4] or m[8] or "")
         if t:
             return t
-    # 2) 압축 날짜 — `20261222-1130_work` / `20261222_1600` (하이픈/밑줄 필수, 시간 4자리)
-    pat_compact = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})[-_](\d{2})(\d{2})(?:[-_](\d{2}))?(?!\d)")
+    # 2) 압축 날짜 — `20261222-1130_work` / `20261222_1600` / `20261222-113045_memo_part1`
+    #    (하이픈/밑줄 필수, 시간 4자리 + 초 2자리는 붙여도 되고 구분자를 둬도 된다)
+    pat_compact = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})[-_](\d{2})(\d{2})(?:[-_]?(\d{2}))?(?!\d)")
     for m in pat_compact.finditer(s):
         t = _valid_stamp_dt(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6]) if m[6] else 0)
         if t:
@@ -339,6 +367,19 @@ def iso_local(d: dt.datetime) -> str:
     return d.isoformat(timespec="seconds")
 
 
+def _file_md5(path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _q_escape(s: str) -> str:
+    """Drive 검색 쿼리 문자열 안의 작은따옴표·역슬래시를 이스케이프한다."""
+    return str(s).replace("\\", "\\\\").replace("'", "\\'")
+
+
 # ─────────────────────────────────────────── 저장소 백엔드
 class LocalBackend:
     """구글 드라이브 데스크톱 앱 / rclone 으로 동기화된 로컬 폴더."""
@@ -347,6 +388,7 @@ class LocalBackend:
 
     def __init__(self, root: str):
         self.root = Path(os.path.expanduser(root))
+        self.cfg: dict = {}          # make_backend 가 설정을 붙여준다(iCloud 우체통 등)
         if not self.root.exists():
             raise SystemExit(f"폴더가 없습니다: {self.root}\n"
                              "· Google 드라이브 데스크톱 앱으로 내 드라이브를 동기화했는지 확인하거나\n"
@@ -402,6 +444,50 @@ class LocalBackend:
             return json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             return None
+
+    # ── iCloud 우체통 수거용 (v1.9.6) ─────────────────────────
+    def upload_to_inbox(self, name: str, data: bytes, mime: str = "audio/mp4") -> str:
+        inbox = self.folder((self.cfg or {}).get("inbox", "_inbox"))
+        p = inbox / name
+        tmp = inbox / f".{name}.hemory-upload"
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
+        return str(p)
+
+    def fingerprint(self, file_id: str) -> dict:
+        p = Path(file_id)
+        st = p.stat()
+        return {"id": str(p), "name": p.name, "size": st.st_size, "md5": _file_md5(p),
+                "trashed": False}
+
+    def discard_uploaded(self, file_id: str) -> None:
+        Path(file_id).unlink(missing_ok=True)
+
+    def find_identical(self, name: str, md5: str, size: int) -> dict | None:
+        """`_inbox` 나 월 폴더에 같은 이름·같은 md5(size 도 같음) 파일이 있으면 그 메타."""
+        cands = [self.folder((self.cfg or {}).get("inbox", "_inbox")) / name]
+        try:
+            for f in list_month_folders(self):
+                cands.append(Path(f) / name)
+        except Exception:
+            pass
+        for p in cands:
+            try:
+                if p.is_file() and p.stat().st_size == int(size) and _file_md5(p) == md5.lower():
+                    return {"id": str(p), "name": p.name, "size": int(size), "md5": md5.lower(),
+                            "trashed": False}
+            except Exception:
+                continue
+        return None
+
+    def has_same_name(self, name: str) -> bool:
+        cands = [self.folder((self.cfg or {}).get("inbox", "_inbox")) / name]
+        try:
+            for f in list_month_folders(self):
+                cands.append(Path(f) / name)
+        except Exception:
+            pass
+        return any(p.is_file() for p in cands)
 
     def list_json(self, folder: Path) -> list[dict]:
         out = []
@@ -597,11 +683,74 @@ class DriveBackend:
             out.append({"name": name, "base": name[:-5], "id": f["id"], "folder_id": folder_id})
         return out
 
+    # ── iCloud 우체통 수거용 (v1.9.6) ─────────────────────────
+    def upload_to_inbox(self, name: str, data: bytes, mime: str = "audio/mp4") -> str:
+        """iCloud 우체통에서 받은 파일을 `_inbox` 로 올린다(새 파일 id 반환)."""
+        return self._upload(self.folder(self.cfg.get("inbox", "_inbox")), name, data, mime)
+
+    def fingerprint(self, file_id: str) -> dict:
+        """업로드된 파일의 실제 메타(존재·크기·md5) — 삭제 전 이중 검증용."""
+        j = self._req("GET", f"{self.API}/files/{file_id}?fields=id,name,size,md5Checksum,parents,trashed")
+        return {"id": j.get("id"), "name": j.get("name"), "size": int(j.get("size") or 0),
+                "md5": j.get("md5Checksum"), "parents": j.get("parents") or [],
+                "trashed": bool(j.get("trashed"))}
+
+    def discard_uploaded(self, file_id: str) -> None:
+        """방금 우리가 올린 검증 실패 사본만 드라이브 휴지통으로(30일 복원) — 기존 파일은 건드리지 않는다."""
+        self._req("PATCH", f"{self.API}/files/{file_id}", json.dumps({"trashed": True}).encode(),
+                  {"Content-Type": "application/json"})
+
+    def _child_folder_ids(self) -> list[str]:
+        cache = getattr(self, "_child_ids_cache", None)
+        if cache is not None:
+            return cache
+        q = (f"'{self.root()}' in parents and mimeType = 'application/vnd.google-apps.folder' "
+             "and trashed = false")
+        j = self._req("GET", f"{self.API}/files?q={urllib.parse.quote(q)}&fields=files(id)&pageSize=1000")
+        ids = [f["id"] for f in (j.get("files") or [])]
+        self._child_ids_cache = ids
+        return ids
+
+    def find_identical(self, name: str, md5: str, size: int) -> dict | None:
+        """Hemory-개인녹음 루트 아래(_inbox·월 폴더)에 같은 이름·같은 md5(size 도 같음) 파일이 있나."""
+        for f in self._named_files(name):
+            fmd5 = (f.get("md5") or "").lower()
+            if f["size"] == int(size) and fmd5 and fmd5 == md5.lower():
+                return f
+        return None
+
+    def has_same_name(self, name: str) -> bool:
+        """Hemory-개인녹음 루트 아래에 같은 이름의 파일(내용 무관)이 있나 — 이름 충돌 시 꼬리표용."""
+        return bool(self._named_files(name))
+
+    def _named_files(self, name: str) -> list[dict]:
+        q = (f"name = '{_q_escape(name)}' and trashed = false "
+             "and mimeType != 'application/vnd.google-apps.folder'")
+        j = self._req("GET", f"{self.API}/files?q={urllib.parse.quote(q)}"
+                             "&fields=files(id,name,size,md5Checksum,parents)&pageSize=100")
+        files = j.get("files") or []
+        if not files:
+            return []
+        allowed = set(self._child_folder_ids())
+        out = []
+        for f in files:
+            if not any(p in allowed for p in (f.get("parents") or [])):
+                continue
+            try:
+                fsz = int(f.get("size") or 0)
+            except Exception:
+                continue
+            out.append({"id": f["id"], "name": f["name"], "size": fsz,
+                        "md5": (f.get("md5Checksum") or "").lower(), "trashed": False})
+        return out
+
 
 def make_backend(cfg: dict):
     if cfg["backend"] == "drive":
         return DriveBackend(cfg)
-    return LocalBackend(cfg["local_root"])
+    be = LocalBackend(cfg["local_root"])
+    be.cfg = cfg
+    return be
 
 
 def folder_of(be, name: str):
@@ -1158,6 +1307,133 @@ def _tidy_duplicate(be, item: dict, cfg: dict, month) -> str:
         return f"정리 실패({e})"
 
 
+# ─────────────────────────────────────────── 긴 녹음 30분 분할 (v1.9.6)
+def resolve_split_start(item: dict, data: bytes, name: str, total_dur: float) -> dt.datetime:
+    """분할 조각 이름의 기준 = 원본 시작 시각.
+
+    메타데이터(creationdate/creation_time) → 파일명 스탬프 → 업로드 시각 − 전체 길이 → 업로드 시각.
+    """
+    meta = audio_recorded_at(data, name)
+    if meta:
+        return meta.astimezone()
+    stamped = parse_stamp(Path(name).stem)
+    if stamped:
+        return stamped.astimezone()
+    created = item.get("created")
+    if created is not None:
+        if created.tzinfo is None:
+            created = created.astimezone()
+        if item.get("from_inbox") and total_dur and total_dur > 0:
+            return created - dt.timedelta(seconds=float(total_dur))
+        return created
+    return now_local()
+
+
+def _ensure_part_audio(be, month, pname: str, pbase: str, pdata: bytes) -> dict:
+    """분할 조각 오디오를 월 폴더에 두고(이미 있으면 재사용) process_one 이 쓸 item 을 만든다."""
+    now = now_local()
+    if be.kind == "local":
+        dest = Path(month) / pname
+        if not dest.exists() or dest.stat().st_size != len(pdata):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(pdata)
+        return {"name": pname, "base": pbase, "path": dest, "size": len(pdata),
+                "created": now, "modified": now, "from_inbox": True, "_split_part": True}
+    fid = be._find_file(pname, month)
+    if not fid:
+        fid = be._upload(month, pname, pdata, mimetypes.guess_type(pname)[0] or "audio/mp4")
+    fp = be.fingerprint(fid)
+    return {"name": pname, "base": pbase, "id": fid, "folder_id": month,
+            "size": int(fp.get("size") or len(pdata)), "created": now, "modified": now,
+            "from_inbox": True, "_split_part": True}
+
+
+def _patch_split_record(be, month, pbase: str, info: dict) -> None:
+    """조각 JSON 에 분할 정보(몇 번째 조각인지·원본 이름)를 남긴다 — 실패해도 본체에는 영향 없음."""
+    try:
+        rec = be.existing_json(month, pbase)
+        if not isinstance(rec, dict):
+            return
+        rec["split"] = info
+        be.write_json(month, f"{pbase}.json", rec)
+    except Exception as e:  # noqa: BLE001
+        log(f"  · 분할 정보 기록 건너뜀: {e}")
+
+
+def try_split_item(be, item: dict, cfg: dict, data: bytes) -> str | None:
+    """긴 녹음(기본 31분 초과)이면 30분 조각으로 나눠 각각 전사·저장한다.
+
+    반환: 첫 조각 base(분할해서 처리했음) / None(분할 대상 아님 → 통파일로 계속).
+    분할·조각 처리 실패는 TransientError — 원본은 그대로 두고 다음 회차에 다시 시도한다.
+    """
+    from hemory_split import (SPLIT_MIN_TAIL_SEC, SPLIT_PART_SEC, SPLIT_THRESHOLD_SEC, SplitError,
+                              find_ffmpeg, plan_split_bounds, probe_duration, split_audio)
+    sp = cfg.get("split") or {}
+    if not sp.get("enabled", True):
+        return None
+    name = item["name"]
+    part_sec = float(sp.get("part_sec") or SPLIT_PART_SEC)
+    threshold = float(sp.get("threshold_sec") or SPLIT_THRESHOLD_SEC)
+    min_tail = float(sp.get("min_tail_sec", SPLIT_MIN_TAIL_SEC))
+    dur = probe_duration(data, name)
+    if not dur or dur <= threshold:
+        return None
+    bounds = plan_split_bounds(dur, part_sec=part_sec, threshold_sec=threshold, min_tail_sec=min_tail)
+    if not bounds:
+        return None
+    log(f"  · 긴 녹음 {dur/60:.1f}분 → 30분 단위 {len(bounds)}조각으로 분할")
+    ffmpeg = find_ffmpeg(cfg)
+    if not ffmpeg:
+        log("  ! ffmpeg 를 찾지 못해 분할을 건너뛰고 통파일로 처리합니다")
+        return None
+    started = resolve_split_start(item, data, name, dur)
+    tmpdir = Path(tempfile.mkdtemp(prefix="hemory-split-"))
+    try:
+        src = tmpdir / f"source{Path(name).suffix or '.m4a'}"
+        src.write_bytes(data)
+        try:
+            parts = split_audio(ffmpeg, src, tmpdir / "parts", bounds, started, log=log)
+        except SplitError as e:
+            raise TransientError(f"분할 실패({name}): {e}") from e
+        first_base = None
+        for i, part in enumerate(parts, start=1):
+            pname, pbase, pstarted = part["name"], part["base"], part["started"]
+            try:
+                pdata = part["path"].read_bytes()
+                month = be.month_folder(pstarted)
+                part_item = _ensure_part_audio(be, month, pname, pbase, pdata)
+                got = process_one(be, part_item, cfg, dry=False, force=False)
+                if got:
+                    _patch_split_record(be, month, pbase, {
+                        "part": i, "parts": len(parts), "source_name": name,
+                        "part_start": part["start"], "part_end": part["end"],
+                        "mode": part.get("mode", ""),
+                    })
+                if first_base is None:
+                    first_base = pbase
+                log(f"  · 조각 {i}/{len(parts)} 저장: {pstarted:%m-%d %H:%M:%S} · {pname}")
+            except TransientError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise TransientError(
+                    f"조각 {i}/{len(parts)} 처리 실패({pname}): {type(e).__name__}: {str(e)[:200]}") from e
+        # 모든 조각이 저장된 뒤에만 원본을 _inbox 에서 치운다(_trash 로 이동 — 드라이브 휴지통 30일 복원)
+        try:
+            trash = be.folder(cfg.get("trash", "_trash"))
+            if be.kind == "local":
+                srcp = Path(item["path"])
+                if srcp.exists() and srcp.parent != trash:
+                    shutil.move(str(srcp), str(Path(trash) / item["name"]))
+            elif item.get("folder_id") != trash:
+                be.move(item, trash)
+            log(f"  · 분할 원본을 휴지통으로(복원 30일): {name}")
+        except Exception as e:  # noqa: BLE001
+            log(f"  · 분할 원본 정리 실패(무시): {e}")
+        return first_base
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _inputs_hash(rec: dict) -> str:
     """다시 처리 루프 방지 — 같은 입력(오디오 크기·문장 시각·색인 제안)이면 다음에 쓰지 않는다."""
     import hashlib
@@ -1247,6 +1523,13 @@ def process_one(be, item: dict, cfg: dict, dry: bool = False, force: bool = Fals
 
     log(f"  · 읽는 중: {name} ({item['size']/1e6:.1f}MB)")
     data = be.read_bytes(item)
+    # ── 긴 녹음(31분 이상) 30분 단위 자동 분할 (v1.9.6) ─────────────
+    #   조각마다 30분 타임라인 칸에 맞는 시작 시각 이름(YYYYMMDD-HHMMSS_memo_partN)을 붙여
+    #   각각 전사·요약·저장한다. 분할 검증 실패는 TransientError → 원본 그대로, 다음 회차 재시도.
+    if not item.get("_split_part"):
+        split_base = try_split_item(be, item, cfg, data)
+        if split_base:
+            return split_base
     # 스탬프가 없으면 전사 전에 오디오 메타데이터로 월을 먼저 확정하고 중복 스킵을 다시 본다.
     # (업로드 시각 기준 월로 먼저 스킵하면 과거 월 음성 메모를 중복 전사하거나 기존 JSON 을 덮을 수 있다)
     meta_at = None
@@ -1546,6 +1829,23 @@ def run_once(cfg: dict, dry: bool = False, limit: int | None = None, force: bool
         if not quiet:
             log(f"백엔드={be.kind} 루트={where}")
 
+        # ── iCloud Drive 임시 우체통 수거 (v1.9.6) ─────────────────
+        #   아이폰 단축어가 iCloud Drive/hemory 에 떨어뜨린 녹음 → Drive _inbox 업로드 → 이중 검증 → iCloud 임시본 삭제.
+        #   설정한 폴더가 실제로 있을 때만 동작하고, 업로드·검증을 통과한 그 파일만 지운다.
+        if not dry:
+            try:
+                from hemory_icloud import pickup_once
+                st_i = pickup_once(be, cfg, log=log)
+                if st_i.get("uploaded") or st_i.get("duplicate") or st_i.get("deleted") or st_i.get("failed"):
+                    log(f"  · iCloud 우체통: 업로드 {st_i['uploaded']} · 중복 {st_i['duplicate']} · "
+                        f"삭제 {st_i['deleted']} · 실패 {st_i['failed']}")
+                    write_status(
+                        icloud_last_pick_at=now_local().isoformat(timespec="seconds"),
+                        icloud_last_stats={k: st_i[k] for k in ("uploaded", "duplicate", "deleted", "failed")},
+                    )
+            except Exception as e:  # noqa: BLE001
+                log(f"  ! iCloud 우체통 수거 건너뜀: {type(e).__name__}: {e}")
+
         items = scan_inbox(be, cfg, need_stable=need_stable, quiet=quiet)
         if not quiet:
             log(f"inbox 오디오 {len(items)}개")
@@ -1559,6 +1859,9 @@ def run_once(cfg: dict, dry: bool = False, limit: int | None = None, force: bool
                     _clear_failure(it.get("name", ""))
             except AuthError:
                 raise
+            except TransientError as e:
+                # 분할 검증 실패 같은 일시 오류 — 실패 횟수를 늘려 휴지통으로 보내지 않고 다음 회차에 다시 시도한다
+                log(f"  ! 일시 오류 — 다음 회차에 다시 시도: {it.get('name')}: {e}")
             except Exception as e:
                 log(f"  ! 실패 {it['name']}: {e}")
                 if not dry:
@@ -1767,6 +2070,18 @@ def watch(cfg: dict, interval: int = WATCH_INTERVAL_SEC, dry: bool = False, limi
     write_status(watch_pid=os.getpid(),
                  watch_started_at=now_local().isoformat(timespec="seconds"),
                  watch_interval_sec=interval)
+    # iCloud Drive 임시 우체통(hemory) 감시 상태를 시작할 때 한 번 알린다 — 폴더가 없으면 아무 일도 안 한다
+    try:
+        from hemory_icloud import existing_dirs as _icloud_dirs, icloud_dirs as _icloud_all_dirs
+        ic_cfg = cfg.get("icloud") or {}
+        if not ic_cfg.get("enabled", True):
+            log("  · iCloud 우체통: 꺼짐(icloud.enabled=false)")
+        elif _icloud_dirs(cfg):
+            log("  · iCloud 우체통 감시: " + ", ".join(str(d) for d in _icloud_dirs(cfg)))
+        else:
+            log("  · iCloud 우체통 폴더 없음(대기): " + ", ".join(str(d) for d in _icloud_all_dirs(cfg)))
+    except Exception:
+        pass
     # 앱 인물 화면이 읽을 목소리 색인 현황을 시작할 때 한 번 써 둔다(앱에 상태 파일이 없으면 표시가 비어 보임)
     try:
         vcfg0 = cfg.get("voice") or {}
