@@ -504,6 +504,9 @@ class TestV198TranscriptionQuality(unittest.TestCase):
         self.assertAlmostEqual(hp._map_time_to_orig(0.5, mapping), 1.5, places=3)
         self.assertAlmostEqual(hp._map_time_to_orig(1.25, mapping), 4.25, places=3)
         self.assertAlmostEqual(hp._map_time_to_orig(99.0, mapping), 4.5, places=3)   # 끝 넘는 시각은 클램프
+        # 세그먼트 끝이 청크 경계(t==c1)에 닿으면 같은 청크 끝으로 — 다음 청크 시작으로 넘기면 침묵이 끼어 보인다
+        self.assertAlmostEqual(hp._map_time_to_orig(1.0, mapping, is_end=True), 2.0, places=3)
+        self.assertAlmostEqual(hp._map_time_to_orig(1.0, mapping, is_end=False), 4.0, places=3)
 
     def test_filter_segments_noise_vs_speech(self):
         import hemory_pipeline as hp
@@ -607,6 +610,46 @@ class TestV198TranscriptionQuality(unittest.TestCase):
             self.assertAlmostEqual(res["segments"][0]["start"], 2.75, places=2)   # 3.0-0.25(패딩) → 원본 시각
             self.assertEqual(res["engine"]["vad"], "filter")
             self.assertAlmostEqual(res["engine"]["speech_sec"], 2.0, places=2)
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_transcribe_mlx_retries_when_filtered_coverage_low(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 20, dtype="float32")
+        state = {"calls": []}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                state["calls"].append(kw.get("no_speech_threshold"))
+                if len(state["calls"]) == 1:
+                    return {"language": "ko", "segments": [
+                        {"start": 0.0, "end": 1.0, "text": "첫 전사 결과", "avg_logprob": -0.4,
+                         "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0}]}
+                return {"language": "ko", "segments": [
+                    {"start": 0.0, "end": 4.0, "text": "재전사 앞부분", "avg_logprob": -0.5,
+                     "no_speech_prob": 0.2, "compression_ratio": 1.0, "temperature": 0.0},
+                    {"start": 4.0, "end": 8.0, "text": "재전사 뒷부분", "avg_logprob": -0.5,
+                     "no_speech_prob": 0.2, "compression_ratio": 1.0, "temperature": 0.0}]}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": int(2.0 * sampling_rate), "end": int(11.0 * sampling_rate)}]   # 9초 말 구간
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True, "short_route_sec": 0.0}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertEqual(len(state["calls"]), 2)
+            self.assertEqual(state["calls"][1], None, "재전사는 침묵 스킵을 끈다")
+            self.assertTrue(res["engine"].get("retried"))
+            self.assertEqual([s["text"] for s in res["segments"]], ["재전사 앞부분", "재전사 뒷부분"])
+            self.assertGreater(res["engine"]["coverage"], 0.8)
         finally:
             hp._MLX.clear()
             hp._MLX.update(old)
@@ -729,6 +772,40 @@ class TestV198SummaryQuality(unittest.TestCase):
         self.assertEqual(out["bullets"], ["누출 원인은 볼트 체결 불량이었다."])
         self.assertEqual(len(out["actions"]), 1)
         self.assertEqual(out["keywords"], ["API 510", "WPS", "누출", "48"])
+
+    def test_finalize_keeps_real_facts_and_tech_keywords(self):
+        import hemory_pipeline as hp
+        out = hp._finalize_summary({"title": "t", "one_line": "x",
+                                    "bullets": ["유수분리기 누출 사실이 확인됨.", "pH와 kV 조정 필요"],
+                                    "keywords": ["pH", "kV", "FIRST", "рез", "이거"]})
+        self.assertEqual(out["bullets"], ["유수분리기 누출 사실이 확인됨.", "pH와 kV 조정 필요"])
+        self.assertEqual(out["keywords"], ["pH", "kV", "FIRST"])
+
+    def test_summarize_chunk_failure_and_low_content_guard(self):
+        import json as _json
+        from unittest import mock
+        import hemory_pipeline as hp
+        segs = [{"start": i * 10.0, "end": i * 10.0 + 8, "text": "가" * 100, "speaker": ""} for i in range(40)]
+        calls = {"n": 0}
+
+        def fake_gen_fail(parts, cfg, json_mode=False, model=None):
+            calls["n"] += 1
+            raise RuntimeError("503")
+
+        cfg = hp.deep_merge(hp.DEFAULTS, {"summary": {"max_chars": 1500}})
+        with mock.patch.object(hp, "gemini_generate", side_effect=fake_gen_fail), \
+             mock.patch.object(hp.time, "sleep", lambda s: None):
+            out = hp.summarize(segs, cfg)
+        self.assertEqual(out["one_line"], "", "모든 구간 요약이 실패하면 빈 요약 → needs_summary 가 다시 채운다")
+
+        def fake_gen_lowpass(parts, cfg, json_mode=False, model=None):
+            return _json.dumps({"title": "t", "one_line": "내용이 거의 없는 짧은 발화입니다.",
+                                "bullets": [], "keywords": []}, ensure_ascii=False)
+
+        with mock.patch.object(hp, "gemini_generate", side_effect=fake_gen_lowpass), \
+             mock.patch.object(hp.time, "sleep", lambda s: None):
+            out2 = hp.summarize(segs, cfg)
+        self.assertEqual(out2["one_line"], "", "긴 전사문에 '내용 없음' 응답이면 실패로 보고 비운다")
 
     def test_low_content_keeps_empty_bullets(self):
         import hemory_pipeline as hp
