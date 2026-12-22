@@ -1,4 +1,5 @@
 /* Hemory 개인용 서비스 워커 — 앱 껍데기만 캐시. 드라이브/제미나이 응답은 절대 캐시하지 않는다.
+   v1.9.8: (파이프라인만 변경 — VAD 슬라이싱·환각 필터·요약 품질, 앱 UI 변경 없음)
    v1.9.7: 설정 화면 '탭 한 번으로 연결 · 센서 + 마이크' 버튼 수정 — 중복 id="s-flip-perm"
            (상태 span 을 s-flip-perm-state 로 분리, 버튼 클릭 핸들러·paintFlipReadout 연결 정상화).
    v1.9.6: (파이프라인만 변경 — iCloud Drive hemory 우체통 수거·검증 후 삭제, 31분 초과 녹음 30분 자동 분할)
@@ -24,7 +25,7 @@
    v1.4.1: 뒤집어 녹음 마이크 연결 유지(스트림 재사용·keepMic) — 엎을 때마다 재세팅하지 않는다.
    v1.4.0: 30분 세그먼트·선택 삭제·Blob 재생·무음 감지(js/pure.js 추가).
    v1.3.2: 네트워크 우선으로 바꿔 새 버전이 다음 실행에 바로 반영되게 했다. */
-const VERSION = "hemory-v1.9.7";
+const VERSION = "hemory-v1.9.8";
 const SHELL = [
   "./",
   "./index.html",
