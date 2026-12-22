@@ -641,6 +641,41 @@ class TestV198TranscriptionQuality(unittest.TestCase):
             hp._MLX.clear()
             hp._MLX.update(old)
 
+    def test_transcribe_mlx_skips_scattered_noise_bursts(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 20, dtype="float32")
+        hit = {"called": False}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                hit["called"] = True
+                return {"segments": []}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            # 1.15초짜리 흩어진 짧은 토막 3개(각 0.3~0.5초) — 20261222-1432 잡음 클립 모양
+            return [
+                {"start": int(5.02 * sr), "end": int(5.50 * sr)},
+                {"start": int(7.71 * sr), "end": int(8.00 * sr)},
+                {"start": int(8.93 * sr), "end": int(9.31 * sr)},
+            ]
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertFalse(hit["called"], "흩어진 소리 조각은 Whisper·faster-whisper 어느 쪽도 부르지 않는다")
+            self.assertEqual(res["segments"], [])
+            self.assertEqual(res["engine"]["noise_bursts"], 3)
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
     def test_transcribe_whisper_routes_short_speech_to_faster(self):
         from unittest import mock
         import hemory_pipeline as hp

@@ -197,7 +197,7 @@ DEFAULTS = {
         # VAD(음성 구간 검지): 침묵 구간을 건너뛰고 실제 말한 구간만 전사한다
         "vad": {"enabled": True, "min_silence_ms": 600, "threshold": 0.5,
                 "padding_ms": 250, "merge_gap_ms": 300, "min_speech_sec": 0.02,
-                "short_route_sec": 3.0},
+                "short_route_sec": 15.0},
     },
     "diarization": {"method": "auto"},      # auto | pyannote | gemini | none
     "summary": {
@@ -1124,7 +1124,16 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
                                               merge_gap_ms=_to_float(vad_cfg.get("merge_gap_ms"), 300))
                 asr_audio, mapping = _slice_audio_regions(audio, regions)
                 vad_mode = "filter"
-                if speech_sec < _to_float(vad_cfg.get("short_route_sec"), 3.0):
+                # 흩어진 짧은 소리 조각들(각 <0.8초, 합 <5초, 여러 토막)은 말이 아닌 잡음으로 본다
+                # (실측: 20261222-1430~1435 잡음 클립 4건은 모두 이 모양, 정상 짧은 메모는 대개 한 토막)
+                bursts = len(raw_regions)
+                max_burst = max((b - x) for x, b in raw_regions) if raw_regions else 0.0
+                if bursts >= 2 and max_burst < 0.8 and speech_sec < 5.0:
+                    log(f"  · 흩어진 짧은 소리 조각({bursts}토막·최대 {max_burst:.2f}초) → 잡음으로 건너뜀")
+                    return {"segments": [], "language": language,
+                            "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "filter",
+                                       "speech_sec": round(speech_sec, 2), "noise_bursts": bursts}}
+                if speech_sec < _to_float(vad_cfg.get("short_route_sec"), 15.0):
                     try:
                         import faster_whisper  # noqa: F401
                         raise _RouteToFaster(speech_sec)
