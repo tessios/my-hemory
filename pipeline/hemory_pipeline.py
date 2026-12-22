@@ -1495,7 +1495,7 @@ SUMMARY_PROMPT = """너는 사용자 본인의 개인 녹음(음성 메모·회�
 - 전사문에 없는 내용은 쓰지 않는다. 이름·날짜·숫자는 들린 그대로 적고, 모르는 것은 비워 둔다.
 - title: 'A와 B 메모'처럼 단어를 나열하지 말고 이 녹음이 무슨 건인지 드러내는 제목(예: "유수분리기 누출 원인 점검 회의"). 제목 끝에 '메모'를 붙이지 않는다.
 - one_line·bullets 에 '~언급'·'~내용이 확인됨' 같은 빈 껍데기 표현을 쓰지 말고, 무엇을 말했는지·결정됐는지·요청됐는지 사실을 구체적으로 쓴다.
-- agenda·decisions·actions 는 회의(meeting)일 때 채운다. actions 는 실제로 누가 무엇을 언제까지 하기로 했을 때만 적는다(owner·task·due, 없으면 ""). 일상·간단 메모는 빈 배열로 둔다.
+- agenda·decisions·actions 는 회의(meeting)일 때 빠짐없이 채운다. 회의에서 누가(또는 어느 팀이) 무엇을 하기로 했으면 actions 에 task 를 구체적으로 적고, 말한 날짜·기한은 due 에, 말한 담당자는 owner 에 적는다(없으면 ""). 결정 사항·할 일·날짜·숫자·기관명은 빠뜨리지 않는다. 일상·간단 메모는 agenda·decisions·actions 를 빈 배열로 둔다.
 - keywords: 사람·조직·프로젝트·설비·기술용어·규격 약어(예: API 510, WPS, PQR, PWHT, UT, PAUT, RT, NDT)·숫자처럼 검색 대상이 되는 말만 3~6개. '진짜','그냥','이거','뭐','네','업무','메모','기록','내용' 같은 불용어·일반어와 깨진 외래어 조각은 넣지 않는다.
 - 전사문이 짧은 맞장구·감탄·알아듣기 힘든 조각뿐이면 지어내지 말고 one_line 에 "내용이 거의 없는 짧은 발화입니다." 라고 적고 bullets·keywords 는 빈 배열로 둔다.
 - type 판단: 여러 사람이 안건을 논의하면 meeting, 혼자 말한 업무 메모면 work, 식사·약속은 meal, 개인적인 일상은 daily, 강의·공부는 study.
@@ -1632,7 +1632,11 @@ def _finalize_summary(j: dict) -> dict:
             seen.add(k.lower())
             kws.append(k)
     out["keywords"] = kws[:6]
-    if not out["bullets"] and out["one_line"] and not _LOW_CONTENT_RE.search(out["one_line"]):
+    low_content = bool(_LOW_CONTENT_RE.search(out["one_line"]) or out["one_line"] == "내용이 거의 없는 짧은 발화입니다.")
+    if low_content and not out["bullets"]:
+        out["title"] = "내용이 거의 없는 짧은 발화"
+        out["keywords"] = []
+    if not out["bullets"] and out["one_line"] and not low_content:
         out["bullets"] = [out["one_line"]]
     if out.get("type") not in TYPES:
         out["type"] = "etc"

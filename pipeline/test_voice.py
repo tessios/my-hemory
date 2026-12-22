@@ -732,8 +732,10 @@ class TestV198SummaryQuality(unittest.TestCase):
 
     def test_low_content_keeps_empty_bullets(self):
         import hemory_pipeline as hp
-        out = hp._finalize_summary({"title": "t", "one_line": "내용이 거의 없는 짧은 발화입니다.", "bullets": [], "keywords": []})
+        out = hp._finalize_summary({"title": "주먹밥과 손톱 단편", "one_line": "내용이 거의 없는 짧은 발화입니다.", "bullets": [], "keywords": ["주먹밥"]})
         self.assertEqual(out["bullets"], [])
+        self.assertEqual(out["title"], "내용이 거의 없는 짧은 발화")
+        self.assertEqual(out["keywords"], [])
 
     def test_prompt_forbids_filler_and_stopword_keywords(self):
         import hemory_pipeline as hp
