@@ -1269,7 +1269,7 @@ function paintFlipReadout(force = false) {
       : flip.pose === "tilt" ? "들고 있는 상태 — 책상에 엎어 두세요"
       : "센서 신호를 기다리는 중";
   }
-  const permEl = $("#s-flip-perm", body);
+  const permEl = $("#s-flip-perm-state", body);
   if (permEl) {
     permEl.textContent = flip.perm === "denied" ? "차단됨"
       : flip.granted ? (flip.hasSignal ? "허용됨 · 신호 정상" : "허용됨") : "확인 필요";
@@ -3960,7 +3960,7 @@ async function renderSettings() {
     <h2>뒤집어서 자동 녹음</h2>
     <div class="srow"><span class="k">뒤집어 녹음</span>
       <button class="sw" id="s-flip-on" role="switch" aria-checked="${faceDownPref() ? "true" : "false"}" aria-label="뒤집어서 자동 녹음"${flip.supported ? "" : " disabled"}><i></i></button></div>
-    <div class="srow"><span class="k">센서 권한</span><span class="v" id="s-flip-perm">${flip.perm === "denied" ? "차단됨" : flip.granted ? (flip.hasSignal ? "허용됨 · 신호 정상" : "허용됨") : "확인 필요"}</span></div>
+    <div class="srow"><span class="k">센서 권한</span><span class="v" id="s-flip-perm-state">${flip.perm === "denied" ? "차단됨" : flip.granted ? (flip.hasSignal ? "허용됨 · 신호 정상" : "허용됨") : "확인 필요"}</span></div>
     <div class="srow"><span class="k">마이크 연결</span><span class="v" id="s-flip-mic" data-mic="lost">${micStatus().live ? "연결됨 · 대기 중에도 열어 둠" : "아직 열지 않음"}</span></div>
     <div class="flip-test">
       <div class="flip-now" id="s-flip-now">—</div>

@@ -15,11 +15,11 @@ const rd = (p) => readFileSync(join(root, p), "utf8");
 
 test("버전 1.9.6 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
   const ver = JSON.parse(rd("version.json"));
-  assert.equal(ver.version, "1.9.6");
-  assert.match(rd("sw.js"), /hemory-v1\.9\.6/);
-  assert.match(rd("js/config.js"), /version:\s*"1\.9\.6"/);
-  assert.match(rd("index.html"), /app\.js\?v=1\.9\.6/);
-  assert.match(rd("index.html"), /app\.css\?v=1\.9\.6/);
+  assert.equal(ver.version, "1.9.7");
+  assert.match(rd("sw.js"), /hemory-v1\.9\.7/);
+  assert.match(rd("js/config.js"), /version:\s*"1\.9\.7"/);
+  assert.match(rd("index.html"), /app\.js\?v=1\.9\.7/);
+  assert.match(rd("index.html"), /app\.css\?v=1\.9\.7/);
 });
 
 test("iCloud 우체통 모듈 — 플레이스홀더·안정성·이중검증·삭제 가드가 있다", () => {
