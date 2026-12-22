@@ -622,7 +622,7 @@ class TestV198TranscriptionQuality(unittest.TestCase):
                 return {"segments": []}
 
         def fake_ts(a, vo, sampling_rate=16000):
-            return [{"start": 100, "end": 100 + int(0.1 * sampling_rate)}]   # 0.1초 < min_speech_sec 0.3
+            return [{"start": 100, "end": 100 + int(0.01 * sampling_rate)}]   # 0.01초 < min_speech_sec 0.02
 
         old = dict(hp._MLX)
         try:

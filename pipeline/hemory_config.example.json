@@ -37,7 +37,7 @@
       "threshold": 0.5,
       "padding_ms": 250,
       "merge_gap_ms": 300,
-      "min_speech_sec": 0.3,
+      "min_speech_sec": 0.02,
       "short_route_sec": 3.0
     }
   },

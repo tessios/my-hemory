@@ -196,7 +196,7 @@ DEFAULTS = {
         "max_compression_ratio": 5.0,         # 이보다 반복이 심한 세그먼트는 버림
         # VAD(음성 구간 검지): 침묵 구간을 건너뛰고 실제 말한 구간만 전사한다
         "vad": {"enabled": True, "min_silence_ms": 600, "threshold": 0.5,
-                "padding_ms": 250, "merge_gap_ms": 300, "min_speech_sec": 0.3,
+                "padding_ms": 250, "merge_gap_ms": 300, "min_speech_sec": 0.02,
                 "short_route_sec": 3.0},
     },
     "diarization": {"method": "auto"},      # auto | pyannote | gemini | none
@@ -1115,7 +1115,7 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             try:
                 raw_regions = _silero_speech_regions(audio, vad_cfg)
                 speech_sec = sum(max(0.0, b - x) for x, b in raw_regions)
-                if not raw_regions or speech_sec < _to_float(vad_cfg.get("min_speech_sec"), 0.3):
+                if not raw_regions or speech_sec < _to_float(vad_cfg.get("min_speech_sec"), 0.02):
                     # 말이 거의 없는 파일 — 무음/잡음으로 보고 빈 결과(호출자가 _trash 로 보냄)
                     return {"segments": [], "language": language,
                             "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "filter",
@@ -1150,23 +1150,70 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
         prompt = str(a.get("initial_prompt") or "").strip()
         if prompt:
             kw["initial_prompt"] = prompt
+        def _raw_of(res_obj: dict) -> list:
+            out = []
+            for s in (res_obj.get("segments") or []):
+                st = float(s.get("start") or 0.0)
+                en = float(s.get("end") if s.get("end") is not None else st)
+                out.append({"start": st, "end": en, "text": s.get("text"),
+                            "avg_logprob": s.get("avg_logprob"), "no_speech_prob": s.get("no_speech_prob"),
+                            "compression_ratio": s.get("compression_ratio"), "temperature": s.get("temperature")})
+            return out
+
+        def _cat_cov(raw_list, total_cat: float) -> float:
+            # 이어붙인 오디오(말 구간) 중 Whisper 가 실제로 세그먼트를 낸 비율
+            if total_cat <= 0:
+                return 0.0
+            cov = 0.0
+            for r in raw_list:
+                a = max(0.0, min(r["start"], total_cat))
+                b = max(0.0, min(r["end"], total_cat))
+                if b > a:
+                    cov += b - a
+            return min(1.0, cov / total_cat)
+
+        def _mapped(raw_list):
+            out = []
+            for r in raw_list:
+                st, en = r["start"], r["end"]
+                if mapping is not None:
+                    st2 = _map_time_to_orig(st, mapping)
+                    en2 = _map_time_to_orig(en, mapping)
+                    st, en = st2, max(st2, en2)
+                rr = dict(r)
+                rr["start"], rr["end"] = st, en
+                out.append(rr)
+            return out
+
         res = mod.transcribe(asr_audio, **kw)
-        raw = []
-        for s in (res.get("segments") or []):
-            st = float(s.get("start") or 0.0)
-            en = float(s.get("end") if s.get("end") is not None else st)
-            if mapping is not None:
-                st2 = _map_time_to_orig(st, mapping)
-                en2 = _map_time_to_orig(en, mapping)
-                st, en = st2, max(st2, en2)
-            raw.append({"start": st, "end": en, "text": s.get("text"),
-                        "avg_logprob": s.get("avg_logprob"), "no_speech_prob": s.get("no_speech_prob"),
-                        "compression_ratio": s.get("compression_ratio"), "temperature": s.get("temperature")})
+        raw = _raw_of(res)
+        total_cat = len(asr_audio) / 16000.0
+        cov = _cat_cov(raw, total_cat) if mapping is not None else 1.0
+        retried = False
+        # 말 구간을 이어붙인 오디오에서 Whisper 의 침묵 스킵(no_speech_prob>0.6 & 낮은 logprob)이
+        # 30초 창을 통째로 날려 커버리지가 절반 미만이면, 스킵을 끄고 한 번 더 전사해 나은 쪽을 쓴다.
+        if mapping is not None and cov < 0.5 and total_cat >= 8.0 and kw.get("no_speech_threshold") is not None:
+            try:
+                kw2 = dict(kw)
+                kw2["no_speech_threshold"] = None
+                res2 = mod.transcribe(asr_audio, **kw2)
+                raw2 = _raw_of(res2)
+                cov2 = _cat_cov(raw2, total_cat)
+                if cov2 > cov + 0.15:
+                    res, raw, cov, retried = res2, raw2, cov2, True
+                    log(f"  · mlx 낮은 커버리지({cov:.0%}) → 침묵 스킵 없이 재전사")
+            except Exception as e:  # noqa: BLE001
+                log(f"  · mlx 재전사 건너뜀: {type(e).__name__}: {str(e)[:100]}")
+        raw = _mapped(raw)
         segs = _filter_whisper_segments(raw, cfg, language=language,
                                         regions=None if mapping is not None else regions)
         eng = {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": vad_mode}
         if speech_sec is not None:
             eng["speech_sec"] = round(speech_sec, 2)
+        if mapping is not None:
+            eng["coverage"] = round(cov, 2)
+            if retried:
+                eng["retried"] = True
         return {"segments": segs, "language": res.get("language") or language, "engine": eng}
     finally:
         if tmp is not None:
@@ -1208,6 +1255,10 @@ def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             vad_parameters=vad_params,
             beam_size=int(a.get("whisper_beam_size") or 5),
             condition_on_previous_text=False,
+            temperature=_temp_tuple(a.get("temperature")),
+            compression_ratio_threshold=_to_float(a.get("compression_ratio_threshold"), 2.4),
+            log_prob_threshold=_to_float(a.get("whisper_logprob_threshold"), -1.0),
+            no_speech_threshold=_to_float(a.get("no_speech_threshold"), 0.6),
         )
         raw = []
         for s in segments:
