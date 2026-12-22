@@ -20,11 +20,25 @@
     "whisper_cpu_threads": 0,
     "whisper_beam_size": 5,
     "language": "ko",
-    "_comment_vad": "침묵 구간 건너뛰기(기본 켜짐). min_silence_ms 를 키우면 더 긴 침묵만 건너뜁니다.",
+    "_comment_quality": "v1.9.8 전사 품질·환각 필터. initial_prompt 는 비워 두는 게 안전합니다(짧은 클립에서 환각을 키움, 실측).",
+    "initial_prompt": "",
+    "temperature": [0.0, 0.2, 0.4],
+    "whisper_logprob_threshold": -1.0,
+    "compression_ratio_threshold": 2.4,
+    "no_speech_threshold": 0.6,
+    "min_avg_logprob": -2.0,
+    "ambiguous_avg_logprob": -1.3,
+    "ambiguous_no_speech": 0.3,
+    "max_compression_ratio": 5.0,
+    "_comment_vad": "말 구간만 잘라 전사합니다(v1.9.8). padding_ms 는 발화 앞뒤 여백, min_speech_sec 미만은 무음으로 보고 버립니다. short_route_sec 미만의 짧은 발화는 faster-whisper 로 전사합니다.",
     "vad": {
       "enabled": true,
       "min_silence_ms": 600,
-      "threshold": 0.5
+      "threshold": 0.5,
+      "padding_ms": 250,
+      "merge_gap_ms": 300,
+      "min_speech_sec": 0.3,
+      "short_route_sec": 3.0
     }
   },
   "diarization": {
@@ -38,7 +52,8 @@
       "gemini-3-flash-preview",
       "gemini-3.5-flash-lite"
     ],
-    "api_key_env": "GEMINI_API_KEY"
+    "api_key_env": "GEMINI_API_KEY",
+    "max_chars": 28000
   },
   "gemini_cli": "gemini",
   "max_minutes": 180,

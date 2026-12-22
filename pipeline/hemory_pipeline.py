@@ -31,6 +31,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -183,8 +184,20 @@ DEFAULTS = {
         "whisper_cpu_threads": 0,          # 0 = ctranslate2 기본(성능 코어 자동). 8 은 M1 8GB 에서 오히려 느렸다(v1.9.5 실측)
         "whisper_beam_size": 5,
         "language": "ko",
+        # 전사 품질·환각 억제 (v1.9.8) — 실측으로 고른 기본값
+        "initial_prompt": "",              # 비우면 안 씀. 짧은 클립에서 환각을 키울 수 있어 기본 꺼짐(실측)
+        "temperature": [0.0, 0.2, 0.4],      # 실패 시 재시도 온도 — 0.6 이상 샘플링이 만드는 환각을 막는다
+        "whisper_logprob_threshold": -1.0,   # whisper 내부 재시도 기준
+        "compression_ratio_threshold": 2.4,  # whisper 내부 재시도 기준(반복 루프)
+        "no_speech_threshold": 0.6,           # whisper 침묵 컷 기준
+        "min_avg_logprob": -2.0,              # 이보다 낮은 세그먼트는 버림(하드 하한)
+        "ambiguous_avg_logprob": -1.3,        # 이 하한~min 사이 + no_speech_prob 높으면 잡음으로 버림
+        "ambiguous_no_speech": 0.3,
+        "max_compression_ratio": 5.0,         # 이보다 반복이 심한 세그먼트는 버림
         # VAD(음성 구간 검지): 침묵 구간을 건너뛰고 실제 말한 구간만 전사한다
-        "vad": {"enabled": True, "min_silence_ms": 600, "threshold": 0.5},
+        "vad": {"enabled": True, "min_silence_ms": 600, "threshold": 0.5,
+                "padding_ms": 250, "merge_gap_ms": 300, "min_speech_sec": 0.3,
+                "short_route_sec": 3.0},
     },
     "diarization": {"method": "auto"},      # auto | pyannote | gemini | none
     "summary": {
@@ -887,8 +900,184 @@ def _patch_pyav_compat() -> None:
     av.open = _open_compat  # type: ignore[assignment]
 
 
+def _to_float(v, default=None):
+    try:
+        if v is None or v == "":
+            return default
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _temp_tuple(v):
+    """temperature 설정을 mlx_whisper 인자로 — 숫자 또는 숫자 목록."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (list, tuple)):
+        xs = [x for x in (_to_float(t) for t in v) if x is not None]
+        if xs:
+            return tuple(xs)
+    return (0.0, 0.2, 0.4)
+
+
+# ─────────────────────────────── 전사 품질·환각 필터 (v1.9.8)
+class _RouteToFaster(RuntimeError):
+    """짧은 발화는 faster-whisper 가 더 정확해 그 경로로 보낸다는 내부 신호."""
+
+    def __init__(self, speech_sec: float):
+        super().__init__(f"short speech {speech_sec:.2f}s")
+        self.speech_sec = speech_sec
+
+
+_ALNUM_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
+# 한국어 전사에 섞이면 안 되는 다른 문자권 조각(키릴·아랍·데바나가리·태국·한자·가나)
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u4E00-\u9FFF\u3040-\u30FF]")
+# 무음·잡음에서 Whisper 가 흔히 뱉는 한국어 환각 상투어. 신뢰 지표가 약할 때만 이 목록으로 거른다.
+_KO_HALLUCINATION_RE = re.compile(
+    r"(시청해\s*주셔서\s*감사|구독과?\s*좋아요|좋아요와?\s*구독|알림\s*설정\s*(?:부탁|눌러)|"
+    r"다음\s*영상에서\s*만나|오늘\s*영상은\s*여기까지|유료\s*광고를?\s*포함하고\s*있|"
+    r"자막\s*(?:제공|제작|by|:)|(?:MBC|KBS|SBS)\s*뉴스\s*\S*\s*입니다|"
+    r"채널에\s*오신\s*것을\s*환영|영상\s*편집\s*및\s*제작)")
+_REPEAT_STRIP_RE = re.compile(r"[\s.,!?…~'\"“”‘’()\[\]{}·\-]+")
+
+
+def _silero_speech_regions(audio, vad_cfg: dict, sr: int = 16000):
+    """Silero VAD 로 말 구간(초)을 찾는다(패딩 없이). faster-whisper 미설치면 예외."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    vo = VadOptions(min_silence_duration_ms=int(vad_cfg.get("min_silence_ms", 600)),
+                    threshold=float(vad_cfg.get("threshold", 0.5)),
+                    speech_pad_ms=0)
+    sp = get_speech_timestamps(audio, vo, sampling_rate=sr)
+    return [(float(s["start"]) / sr, float(s["end"]) / sr) for s in sp]
+
+
+def _vad_regions_padded(raw_regions, dur: float, pad_ms: float = 250, merge_gap_ms: float = 300):
+    """가까운 말 구간을 합치고 앞뒤로 패딩한다(문장 첫·끝 단어 잘림 방지)."""
+    if not raw_regions:
+        return []
+    regs = sorted(raw_regions)
+    merged = [list(regs[0])]
+    for a, b in regs[1:]:
+        if a - merged[-1][1] <= merge_gap_ms / 1000.0:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out = []
+    for a, b in merged:
+        a2 = max(0.0, a - pad_ms / 1000.0)
+        b2 = min(dur, b + pad_ms / 1000.0)
+        if b2 <= a2:
+            continue
+        if out and a2 <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b2)
+        else:
+            out.append([a2, b2])
+    return [(float(a), float(b)) for a, b in out]
+
+
+def _slice_audio_regions(audio, regions, sr: int = 16000):
+    """말 구간만 잘라 이어붙이고, 이어붙인 시각 ↔ 원본 시각 매핑을 돌려준다.
+
+    mapping: [(붙인 시작, 붙인 끝, 원본 시작, 원본 끝), …] (초)
+    """
+    import numpy as np
+    parts, mapping, pos = [], [], 0.0
+    for a, b in regions:
+        i0 = max(0, int(round(a * sr)))
+        i1 = min(len(audio), int(round(b * sr)))
+        if i1 <= i0:
+            continue
+        ch = audio[i0:i1]
+        d = len(ch) / float(sr)
+        mapping.append((pos, pos + d, i0 / float(sr), i1 / float(sr)))
+        parts.append(ch)
+        pos += d
+    if not parts:
+        dur = len(audio) / float(sr)
+        return audio, [(0.0, dur, 0.0, dur)]
+    return np.concatenate(parts).astype("float32"), mapping
+
+
+def _map_time_to_orig(t: float, mapping) -> float:
+    """이어붙인 오디오의 시각 t(초)를 원본 오디오 시각으로 되돌린다."""
+    for c0, c1, o0, o1 in mapping:
+        if t < c1:
+            return o0 + max(0.0, min(t - c0, c1 - c0))
+    return mapping[-1][3] if mapping else float(t)
+
+
+def _overlap_sec(a0: float, a1: float, regions) -> float:
+    return sum(max(0.0, min(a1, b) - max(a0, a)) for a, b in (regions or []))
+
+
+def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", regions=None) -> list[dict]:
+    """Whisper(mlx·faster-whisper 공통) 세그먼트 품질·환각 필터.
+
+    음향·확률 지표(avg_logprob·no_speech_prob·compression_ratio·VAD 겹침)를 1차 기준으로,
+    한국어 환각 상투어와 의미 없는 기호 세그먼트를 2차로 거른다. 정상 영문 약어(API 510,
+    WPS, PQR, PWHT, UT… )는 영문이라는 이유만으로 버리지 않고, 한국어 문장에 섞인 다른
+    문자권 조각(키릴 등)만 거른다.
+    """
+    a = cfg.get("asr") or {}
+    min_lp = _to_float(a.get("min_avg_logprob"), -2.0)
+    amb_lp = _to_float(a.get("ambiguous_avg_logprob"), -1.3)
+    amb_nsp = _to_float(a.get("ambiguous_no_speech"), 0.3)
+    max_cr = _to_float(a.get("max_compression_ratio"), 5.0)
+    nsp_thr = _to_float(a.get("no_speech_threshold"), 0.6)
+    ko = (language or "").startswith("ko")
+    out = []
+    prev_norm, repeat = None, 0
+    for s in raw:
+        text = re.sub(r"\s+", " ", str(s.get("text") or "")).strip()
+        if not text or not _ALNUM_RE.search(text):
+            continue
+        if ko and _FOREIGN_SCRIPT_RE.search(text) and not _HANGUL_RE.search(text):
+            continue
+        alp = _to_float(s.get("avg_logprob"))
+        if alp is None:                     # NaN(mlx 가 신뢰값을 못 낸 경우) → 버림
+            continue
+        cr = _to_float(s.get("compression_ratio"))
+        nsp = _to_float(s.get("no_speech_prob"))
+        temp = _to_float(s.get("temperature"))
+        if cr is not None and cr > max_cr:
+            continue
+        if alp < min_lp:
+            continue
+        if alp < amb_lp and nsp is not None and nsp >= amb_nsp:
+            continue
+        if nsp is not None and nsp > nsp_thr and alp < -1.0:
+            continue
+        st = float(s.get("start") or 0.0)
+        en = float(s.get("end") if s.get("end") is not None else st)
+        if en < st:
+            en = st
+        if regions:
+            dur = max(0.001, en - st)
+            if _overlap_sec(st, en, regions) < min(0.10, dur * 0.25):
+                continue
+        weak = (nsp is not None and nsp >= 0.5) or alp < -0.8 or (temp is not None and temp > 0.0)
+        if weak and ko and _KO_HALLUCINATION_RE.search(text):
+            continue
+        norm = _REPEAT_STRIP_RE.sub("", text)
+        if norm and norm == prev_norm:
+            repeat += 1
+        else:
+            prev_norm, repeat = norm, 1
+        if repeat >= 3:                     # 같은 문장이 3번째부터 반복되면 루프로 본다
+            continue
+        out.append({"i": len(out), "start": round(st, 2), "end": round(en, 2), "speaker": "", "text": text})
+    return out
+
+
 def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
-    """mlx-whisper(MPS/Apple MLX)로 전사한다 — M1 실측 medium 45초 8.2초 vs CPU int8 14.4초(v1.9.5)."""
+    """mlx-whisper(MPS/Apple MLX)로 전사한다 — M1 실측 medium 45초 8.2초 vs CPU int8 14.4초(v1.9.5).
+
+    v1.9.8: Silero VAD 로 찾은 말 구간만 패딩과 함께 잘라 이어붙인 오디오를 전사하고(비음성 구간 제거),
+    세그먼트 시각을 원본 시각으로 되돌려 공통 품질·환각 필터를 적용한다.
+    말이 아주 짧은 녹음은 mlx medium 이 약해 faster-whisper 로 보낸다(_RouteToFaster).
+    """
     import tempfile
     spec = _mlx_spec()
     mod = spec.get("module")
@@ -913,67 +1102,79 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             raise AudioDecodeError(f"{type(e).__name__}: {str(e)[:160]}") from e
         a = cfg["asr"]
         repo = _mlx_repo(cfg)
+        language = a.get("language") or "ko"
         vad_cfg = a.get("vad") or {}
         vad_on = bool(vad_cfg.get("enabled", True))
+        regions = None
+        mapping = None
+        asr_audio = audio
+        speech_sec = None
         vad_mode = "off"
         if vad_on:
-            # mlx-whisper 에는 VAD 필터가 없어, 무음 파일이 환각 문장을 만들지 않도록
-            # 먼저 Silero VAD 로 '말이 한 구간이라도 있는지'만 본다(타임스탬프는 원본 그대로 유지).
+            # mlx-whisper 에는 VAD 필터가 없어, Silero VAD 로 말 구간만 잘라 이어붙여 전사한다.
             try:
-                from faster_whisper.vad import VadOptions, get_speech_timestamps
-                vo = VadOptions(min_silence_duration_ms=int(vad_cfg.get("min_silence_ms", 600)),
-                                threshold=float(vad_cfg.get("threshold", 0.5)))
-                speech = get_speech_timestamps(audio, vo, sampling_rate=16000)
-                if not speech:
-                    return {"segments": [], "language": a.get("language") or "ko",
-                            "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "gate"}}
-                vad_mode = "gate"
+                raw_regions = _silero_speech_regions(audio, vad_cfg)
+                speech_sec = sum(max(0.0, b - x) for x, b in raw_regions)
+                if not raw_regions or speech_sec < _to_float(vad_cfg.get("min_speech_sec"), 0.3):
+                    # 말이 거의 없는 파일 — 무음/잡음으로 보고 빈 결과(호출자가 _trash 로 보냄)
+                    return {"segments": [], "language": language,
+                            "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "filter",
+                                       "speech_sec": round(speech_sec or 0.0, 2)}}
+                dur = len(audio) / 16000.0
+                regions = _vad_regions_padded(raw_regions, dur,
+                                              pad_ms=_to_float(vad_cfg.get("padding_ms"), 250),
+                                              merge_gap_ms=_to_float(vad_cfg.get("merge_gap_ms"), 300))
+                asr_audio, mapping = _slice_audio_regions(audio, regions)
+                vad_mode = "filter"
+                if speech_sec < _to_float(vad_cfg.get("short_route_sec"), 3.0):
+                    try:
+                        import faster_whisper  # noqa: F401
+                        raise _RouteToFaster(speech_sec)
+                    except ImportError:
+                        pass
+            except _RouteToFaster:
+                raise
             except Exception as e:  # noqa: BLE001
-                log(f"  · mlx VAD 게이트 건너뜀: {type(e).__name__}: {str(e)[:100]}")
-        res = mod.transcribe(
-            audio,
+                log(f"  · mlx VAD 필터 건너뜀: {type(e).__name__}: {str(e)[:100]}")
+                regions, mapping, asr_audio, vad_mode = None, None, audio, "error"
+        kw = dict(
             path_or_hf_repo=repo,
             language=a.get("language") or None,
             condition_on_previous_text=False,
             word_timestamps=False,
-            no_speech_threshold=0.6,
-            logprob_threshold=-1.0,
+            temperature=_temp_tuple(a.get("temperature")),
+            compression_ratio_threshold=_to_float(a.get("compression_ratio_threshold"), 2.4),
+            logprob_threshold=_to_float(a.get("whisper_logprob_threshold"), -1.0),
+            no_speech_threshold=_to_float(a.get("no_speech_threshold"), 0.6),
         )
-        segs = []
+        prompt = str(a.get("initial_prompt") or "").strip()
+        if prompt:
+            kw["initial_prompt"] = prompt
+        res = mod.transcribe(asr_audio, **kw)
+        raw = []
         for s in (res.get("segments") or []):
-            text = str(s.get("text") or "").strip()
-            if not text:
-                continue
-            start = round(float(s.get("start") or 0.0), 2)
-            end = round(float(s.get("end") or start), 2)
-            segs.append({"i": len(segs), "start": start, "end": end, "speaker": "", "text": text})
-        return {"segments": segs, "language": res.get("language") or a.get("language") or "ko",
-                "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": vad_mode}}
+            st = float(s.get("start") or 0.0)
+            en = float(s.get("end") if s.get("end") is not None else st)
+            if mapping is not None:
+                st2 = _map_time_to_orig(st, mapping)
+                en2 = _map_time_to_orig(en, mapping)
+                st, en = st2, max(st2, en2)
+            raw.append({"start": st, "end": en, "text": s.get("text"),
+                        "avg_logprob": s.get("avg_logprob"), "no_speech_prob": s.get("no_speech_prob"),
+                        "compression_ratio": s.get("compression_ratio"), "temperature": s.get("temperature")})
+        segs = _filter_whisper_segments(raw, cfg, language=language,
+                                        regions=None if mapping is not None else regions)
+        eng = {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": vad_mode}
+        if speech_sec is not None:
+            eng["speech_sec"] = round(speech_sec, 2)
+        return {"segments": segs, "language": res.get("language") or language, "engine": eng}
     finally:
         if tmp is not None:
             tmp.close()
 
 
-def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
-    _patch_pyav_compat()
-    if whisper_backend(cfg) == "mlx":
-        try:
-            res = transcribe_mlx(path_or_bytes, cfg, name)
-            _MLX["fails"] = 0
-            return res
-        except AudioDecodeError:
-            raise                                  # 깨진 파일은 백엔드 책임이 아니다 — MLX 를 끄지 않는다
-        except Exception as e:  # noqa: BLE001
-            _MLX["fails"] = int(_MLX.get("fails") or 0) + 1
-            log(f"  ! mlx-whisper 실패({type(e).__name__}: {str(e)[:140]}) → 이 파일은 faster-whisper(CPU) 로 폴백")
-            if _MLX["fails"] >= 2:
-                _MLX["failed"] = True
-                log("  ! mlx-whisper 2회 연속 실패 → 이 프로세스에서는 faster-whisper CPU int8 로 고정")
-            try:
-                import mlx.core as mx  # type: ignore
-                mx.clear_cache()
-            except Exception:
-                pass
+def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
+    """기존 faster-whisper(CPU int8) 경로 — vad_filter 로 비음성 구간을 먼저 뺀 뒤 전사하고 공통 필터를 적용한다."""
     try:
         model = _whisper_model(cfg)
     except ImportError:
@@ -1008,13 +1209,17 @@ def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             beam_size=int(a.get("whisper_beam_size") or 5),
             condition_on_previous_text=False,
         )
-        segs = []
-        for i, s in enumerate(segments):
+        raw = []
+        for s in segments:
             text = (s.text or "").strip()
             if not text:
                 continue
-            segs.append({"i": len(segs), "start": round(float(s.start), 2), "end": round(float(s.end), 2),
-                         "speaker": "", "text": text})
+            raw.append({"start": float(s.start), "end": float(s.end), "text": text,
+                        "avg_logprob": getattr(s, "avg_logprob", None),
+                        "no_speech_prob": getattr(s, "no_speech_prob", None),
+                        "compression_ratio": getattr(s, "compression_ratio", None),
+                        "temperature": getattr(s, "temperature", None)})
+        segs = _filter_whisper_segments(raw, cfg, language=a.get("language") or "ko")
         eff = _WHISPER.get("effective") or {"device": a["whisper_device"], "compute_type": a["whisper_compute"]}
         return {"segments": segs, "language": getattr(info, "language", None) or a.get("language") or "ko",
                 "engine": {"asr": f"faster-whisper/{a['whisper_model']}", "device": eff.get("device", a["whisper_device"]),
@@ -1022,6 +1227,32 @@ def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
     finally:
         if tmp is not None:
             tmp.close()
+
+
+def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
+    _patch_pyav_compat()
+    if whisper_backend(cfg) == "mlx":
+        try:
+            res = transcribe_mlx(path_or_bytes, cfg, name)
+            _MLX["fails"] = 0
+            return res
+        except _RouteToFaster as e:
+            # 짧은 발화(≤ short_route_sec)는 mlx medium 보다 faster-whisper 가 정확해 그쪽으로 보낸다
+            log(f"  · 짧은 발화({e.speech_sec:.1f}초) → faster-whisper 로 전사")
+        except AudioDecodeError:
+            raise                                  # 깨진 파일은 백엔드 책임이 아니다 — MLX 를 끄지 않는다
+        except Exception as e:  # noqa: BLE001
+            _MLX["fails"] = int(_MLX.get("fails") or 0) + 1
+            log(f"  ! mlx-whisper 실패({type(e).__name__}: {str(e)[:140]}) → 이 파일은 faster-whisper(CPU) 로 폴백")
+            if _MLX["fails"] >= 2:
+                _MLX["failed"] = True
+                log("  ! mlx-whisper 2회 연속 실패 → 이 프로세스에서는 faster-whisper CPU int8 로 고정")
+            try:
+                import mlx.core as mx  # type: ignore
+                mx.clear_cache()
+            except Exception:
+                pass
+    return _transcribe_faster(path_or_bytes, cfg, name)
 
 
 def gemini_generate(parts: list, cfg: dict, json_mode: bool = False, model: str | None = None) -> str:
@@ -1189,46 +1420,219 @@ def diarize(segs: list[dict], data: bytes, item: dict, cfg: dict) -> tuple[list[
 
 
 # ─────────────────────────────────────────── 요약
-SUMMARY_PROMPT = """너는 사용자 본인의 개인 녹음을 정리하는 비서다. 아래 전사문을 읽고 JSON 하나로만 답하라.
+SUMMARY_PROMPT = """너는 사용자 본인의 개인 녹음(음성 메모·회의)을 정리하는 비서다. 아래 전사문만 근거로 JSON 하나로만 답하라.
 
 {{
-  "title": "내용을 12자 내외로 요약한 제목",
+  "title": "주제가 한눈에 보이는 한국어 제목 (8~24자)",
   "type": "meeting|work|meal|daily|study|etc",
-  "one_line": "한 문장 요약",
-  "bullets": ["핵심 3~5개"],
+  "one_line": "이 녹음의 핵심을 담은 한 문장",
+  "bullets": ["핵심 2~5개 — 누가/무엇을/어떻게를 숫자·날짜·고유명사까지 구체적으로"],
   "agenda": ["회의일 때 안건"],
   "decisions": ["회의일 때 결정 사항"],
   "actions": [{{"owner":"","task":"","due":""}}],
-  "keywords": ["키워드 5개"]
+  "keywords": ["검색에 쓸 핵심어 3~6개"]
 }}
 
 규칙:
-- 전사문에 없는 내용은 쓰지 않는다. 이름·날짜·숫자는 들린 그대로.
-- 회의(meeting)면 agenda·decisions·actions 를 채우고, 일상·식사·업무 메모면 bullets 중심으로 짧게.
-- type 판단: 여러 사람이 안건을 논의하면 meeting, 혼자 말한 업무 메모면 work, 식사·약속은 meal,
-  개인적인 일상은 daily, 강의·공부는 study.
+- 전사문에 없는 내용은 쓰지 않는다. 이름·날짜·숫자는 들린 그대로 적고, 모르는 것은 비워 둔다.
+- title: 'A와 B 메모'처럼 단어를 나열하지 말고 이 녹음이 무슨 건인지 드러내는 제목(예: "유수분리기 누출 원인 점검 회의"). 제목 끝에 '메모'를 붙이지 않는다.
+- one_line·bullets 에 '~언급'·'~내용이 확인됨' 같은 빈 껍데기 표현을 쓰지 말고, 무엇을 말했는지·결정됐는지·요청됐는지 사실을 구체적으로 쓴다.
+- agenda·decisions·actions 는 회의(meeting)일 때 채운다. actions 는 실제로 누가 무엇을 언제까지 하기로 했을 때만 적는다(owner·task·due, 없으면 ""). 일상·간단 메모는 빈 배열로 둔다.
+- keywords: 사람·조직·프로젝트·설비·기술용어·규격 약어(예: API 510, WPS, PQR, PWHT, UT, PAUT, RT, NDT)·숫자처럼 검색 대상이 되는 말만 3~6개. '진짜','그냥','이거','뭐','네','업무','메모','기록','내용' 같은 불용어·일반어와 깨진 외래어 조각은 넣지 않는다.
+- 전사문이 짧은 맞장구·감탄·알아듣기 힘든 조각뿐이면 지어내지 말고 one_line 에 "내용이 거의 없는 짧은 발화입니다." 라고 적고 bullets·keywords 는 빈 배열로 둔다.
+- type 판단: 여러 사람이 안건을 논의하면 meeting, 혼자 말한 업무 메모면 work, 식사·약속은 meal, 개인적인 일상은 daily, 강의·공부는 study.
 - 한국어 존댓말, 과장 없이.
 
 전사문({n}문장):
 {transcript}"""
 
+CHUNK_PROMPT = """너는 개인 녹음의 긴 전사문을 구간별로 정리하는 비서다. 아래 이 구간의 전사문만 근거로 JSON 하나로만 답하라.
+
+{{
+  "bullets": ["이 구간의 핵심 사실·논의 3~6개 — 누가 무엇을, 숫자·날짜·이름까지 구체적으로"],
+  "decisions": ["이 구간에서 명시적으로 결정된 것"],
+  "actions": [{{"owner":"","task":"","due":""}}],
+  "keywords": ["검색용 핵심어 3~6개 — 기술용어·약어·고유명사 위주"]
+}}
+
+규칙: 전사문에 없는 내용은 쓰지 않는다. '~언급'·'~내용이 확인됨' 같은 빈 표현 금지. 불용어('진짜','그냥','이거' 등)와 깨진 외래어 조각은 keywords 에 넣지 않는다.
+[구간 {k}/{total} · {t0:.0f}초~{t1:.0f}초 · {n}문장]
+{transcript}"""
+
+MERGE_LEAD = ("아래는 긴 녹음을 구간별로 먼저 정리한 메모다(원문 전사문 전체를 구간별로 요약한 것). "
+              "이 메모들만 근거로, 녹음 전체를 아우르는 최종 JSON 을 답하라. 중간 구간의 결정·할 일·숫자를 빠뜨리지 말라.\n\n")
+
+_SUMMARY_STOPWORDS = {
+    # 한국어 불용어·일반어·메타어
+    "진짜", "그냥", "이거", "그거", "저거", "뭐", "뭐지", "뭐라고", "네", "예", "아", "어", "음",
+    "그", "이", "저", "및", "그리고", "근데", "그러니까", "일단", "좀", "더", "잘", "안", "못",
+    "때", "거", "것", "수", "등", "중", "위해", "대한", "관련", "업무", "메모", "기록", "내용",
+    "대화", "음성", "녹음", "확인", "언급", "회의", "정리", "공유", "진행", "작업", "부분", "문제",
+    "상황", "경우", "사람", "오늘", "내일", "어제", "지금", "여기", "거기", "저기", "이런", "그런",
+    "저런", "그때", "이때", "다시", "한번", "그것", "이것", "저것", "정도", "이후", "이전", "때문",
+    # English function words
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+    "not", "but", "you", "your", "our", "can", "will", "would", "should", "about", "into", "than",
+    "then", "they", "them", "their", "there", "here", "what", "when", "where", "which", "who", "how",
+    "why", "all", "any", "some", "more", "most", "very", "just", "like", "also",
+}
+_FILLER_BULLET_RE = re.compile(
+    r"^[\"'“”‘’]?(.{1,24}?)(?:을|를|에\s*대해|에\s*관해|에\s*대한)?\s*언급(?:됨|되었|되었다|함|했습니다|했다|한\s*내용)?[.!]?$")
+_FILLER_CHECK_RE = re.compile(r"(?:내용|사실)이?\s*(?:확인|기록)됨[.!]?$")
+_KW_ALLOWED_RE = re.compile(r"^[\w\uac00-\ud7a3][\w\uac00-\ud7a3 .·\-/+&()]*$")
+_LOW_CONTENT_RE = re.compile(r"내용이\s*(?:거의\s*)?없|짧은\s*(?:발화|응답|감탄)")
+
+
+def _transcript_text(segs: list[dict]) -> str:
+    lines = []
+    for s in segs:
+        t = str(s.get("text") or "").strip()
+        if not t:
+            continue
+        st = float(s.get("start") or 0.0)
+        spk = str(s.get("speaker") or "").strip()
+        lines.append(f"[{st:.0f}s] {spk}: {t}" if spk else f"[{st:.0f}s] {t}")
+    return "\n".join(lines)
+
+
+def _parse_json_obj(out: str) -> dict:
+    try:
+        j = json.loads(out[out.find("{"): out.rfind("}") + 1])
+        return j if isinstance(j, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clean_summary_list(items, limit: int = 6) -> list[str]:
+    out: list[str] = []
+    for x in items or []:
+        t = re.sub(r"\s+", " ", str(x or "")).strip(" -•·\t")
+        if not t or not re.search(r"[0-9A-Za-z\uac00-\ud7a3]", t):
+            continue
+        if t not in out:
+            out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _is_filler_bullet(t: str) -> bool:
+    """'주먹밥 멕시코 언급' 같은 빈 껍데기 불릿 판정(짧고 앞부분이 4토큰 이하일 때만)."""
+    s = re.sub(r"[\"'“”‘’]", "", str(t or "")).strip()
+    m = _FILLER_BULLET_RE.match(s)
+    if m:
+        head = m.group(1).strip()
+        if len(s) <= 30 and len(head.split()) <= 4:
+            return True
+    if len(s) <= 40 and _FILLER_CHECK_RE.search(s):
+        return True
+    return False
+
+
+def _kw_ok(t: str) -> bool:
+    t = t.strip(" .·-")
+    if not t:
+        return False
+    if t.lower() in _SUMMARY_STOPWORDS:
+        return False
+    if len(re.sub(r"[\s·\-]", "", t)) <= 1:
+        return False
+    if not _KW_ALLOWED_RE.match(t):
+        return False
+    if re.fullmatch(r"[A-Za-z .\-]+", t):
+        words = [w for w in re.split(r"[\s\-]", t) if w]
+        # 'Ja tu' 처럼 짧은 소문자 영문 조각은 깨진 외래어로 본다(acronym·3자 이상 단어는 허용)
+        if words and max(len(w) for w in words) <= 2 and not all(w.isupper() for w in words):
+            return False
+    return True
+
+
+def _finalize_summary(j: dict) -> dict:
+    """모델이 뽑은 요약을 정리한다 — 불용어·빈 불릿·깨진 키워드 제거, 길이·개수 제한."""
+    out = dict(j or {})
+    title = re.sub(r"\s+", " ", str(out.get("title") or "")).strip().strip("\"'“”‘’")
+    title = re.sub(r"[\s.]+$", "", title)
+    out["title"] = title[:40]
+    out["one_line"] = re.sub(r"\s+", " ", str(out.get("one_line") or "")).strip()
+    bullets = [b for b in _clean_summary_list(out.get("bullets"), limit=8) if not _is_filler_bullet(b)]
+    out["bullets"] = bullets[:6]
+    out["agenda"] = _clean_summary_list(out.get("agenda"), limit=6)
+    out["decisions"] = _clean_summary_list(out.get("decisions"), limit=6)
+    acts = []
+    for a in (out.get("actions") or []):
+        if isinstance(a, dict):
+            task = str(a.get("task") or "").strip()
+            if task:
+                acts.append({"owner": str(a.get("owner") or "").strip(), "task": task,
+                             "due": str(a.get("due") or "").strip()})
+    out["actions"] = acts[:6]
+    kws: list[str] = []
+    seen = set()
+    for k in (out.get("keywords") or []):
+        k = re.sub(r"\s+", " ", str(k or "")).strip()
+        if _kw_ok(k) and k.lower() not in seen:
+            seen.add(k.lower())
+            kws.append(k)
+    out["keywords"] = kws[:6]
+    if not out["bullets"] and out["one_line"] and not _LOW_CONTENT_RE.search(out["one_line"]):
+        out["bullets"] = [out["one_line"]]
+    if out.get("type") not in TYPES:
+        out["type"] = "etc"
+    return out
+
 
 def summarize(segs: list[dict], cfg: dict, hint: str = "") -> dict:
-    transcript = "\n".join(
-        (f"[{s['start']:.0f}s] {s.get('speaker','')}: {s['text']}" if s.get("speaker") else f"[{s['start']:.0f}s] {s['text']}")
-        for s in segs)
-    head = transcript[:60000]
-    prompt = SUMMARY_PROMPT.format(n=len(segs), transcript=head)
-    if hint:
-        prompt += f"\n참고: {hint}"
-    out = gemini_generate([{"text": prompt}], cfg, json_mode=True)
-    try:
-        j = json.loads(out[out.find("{") : out.rfind("}") + 1])
-    except Exception:
+    """전사문 → 제목·한 줄 요약·핵심·안건·결정·할 일·키워드 (v1.9.8).
+
+    긴 전사문(summary.max_chars 초과)은 구간별로 먼저 정리한 뒤 하나로 합쳐 중간 핵심이 잘리지 않게 한다.
+    """
+    scfg = cfg.get("summary") or {}
+    max_chars = int(_to_float(scfg.get("max_chars"), 28000) or 28000)
+    transcript = _transcript_text(segs)
+    if not transcript.strip():
         return {"one_line": "", "bullets": [], "agenda": [], "decisions": [], "actions": [], "keywords": []}
-    if j.get("type") not in TYPES:
-        j["type"] = "etc"
-    return j
+    if len(transcript) <= max_chars:
+        prompt = SUMMARY_PROMPT.format(n=len(segs), transcript=transcript)
+        if hint:
+            prompt += f"\n참고: {hint}"
+        out = gemini_generate([{"text": prompt}], cfg, json_mode=True)
+        j = _parse_json_obj(out)
+    else:
+        chunks: list[list[dict]] = []
+        cur: list[dict] = []
+        cur_len = 0
+        for s in segs:
+            t = str(s.get("text") or "").strip()
+            if not t:
+                continue
+            ln = len(t) + 14
+            if cur and cur_len + ln > max_chars:
+                chunks.append(cur)
+                cur, cur_len = [], 0
+            cur.append(s)
+            cur_len += ln
+        if cur:
+            chunks.append(cur)
+        notes = []
+        for idx, part in enumerate(chunks, 1):
+            t0 = float(part[0].get("start") or 0.0)
+            t1 = float(part[-1].get("end") or part[-1].get("start") or 0.0)
+            pr = CHUNK_PROMPT.format(k=idx, total=len(chunks), t0=t0, t1=t1, n=len(part),
+                                     transcript=_transcript_text(part))
+            pj = _parse_json_obj(gemini_generate([{"text": pr}], cfg, json_mode=True))
+            notes.append({"구간": f"{idx}/{len(chunks)}", "시작초": round(t0), "요약": _clean_summary_list(pj.get("bullets"), limit=8),
+                          "결정": _clean_summary_list(pj.get("decisions"), limit=5),
+                          "할일": pj.get("actions") or [], "키워드": _clean_summary_list(pj.get("keywords"), limit=8)})
+            if idx < len(chunks):
+                time.sleep(1)                     # 무료 티어 분당 한도 완화
+        notes_txt = json.dumps(notes, ensure_ascii=False)
+        prompt = MERGE_LEAD + SUMMARY_PROMPT.format(n=len(segs), transcript=notes_txt[:max_chars])
+        if hint:
+            prompt += f"\n참고: {hint}"
+        j = _parse_json_obj(gemini_generate([{"text": prompt}], cfg, json_mode=True))
+    if not j:
+        return {"one_line": "", "bullets": [], "agenda": [], "decisions": [], "actions": [], "keywords": []}
+    return _finalize_summary(j)
 
 
 # ─────────────────────────────────────────── 처리

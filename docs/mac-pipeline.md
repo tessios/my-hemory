@@ -89,14 +89,19 @@ printf 'export GEMINI_API_KEY="AIza..."\n' > ~/.config/hemory/env && chmod 600 ~
 | `local_root` | A 방식 경로 | 위 경로 |
 | `asr.engine` | `auto` / `whisper` / `gemini` | `auto`(whisper 있으면 whisper) |
 | `asr.whisper_model` | `small` `medium` `large-v3-turbo` | Apple Silicon: `medium`(정확도·속도 균형), 느리면 `small` |
-| `asr.vad` | `{ "enabled": true, "min_silence_ms": 600, "threshold": 0.5 }` — 침묵 구간을 건너뛰고 말한 구간만 전사 | 기본값 그대로(켜기) 권장 |
+| `asr.vad` | `{ "enabled": true, "min_silence_ms": 600, "threshold": 0.5, "padding_ms": 250, "merge_gap_ms": 300, "min_speech_sec": 0.3, "short_route_sec": 3.0 }` — 침묵 구간을 빼고 말한 구간만 전사 | 기본값 그대로(켜기) 권장 |
+| `asr.temperature` | `[0.0, 0.2, 0.4]` — 실패 시 재시도 온도(0.6 이상 샘플링은 환각을 키워 제한) | 기본값 |
+| `asr.min_avg_logprob` / `ambiguous_avg_logprob` / `ambiguous_no_speech` / `max_compression_ratio` | 세그먼트 품질·환각 필터 기준 | 기본값(실측) |
 | `diarization.method` | `auto` / `pyannote` / `gemini` / `none` | `auto` |
 | `summary.model` | Gemini 모델 | `gemini-3.6-flash` |
 | `retention_days` | 보관 일수 | `0` (0 = 자동 정리 안 함) |
 
 ### 침묵 구간 자동 건너뛰기 (VAD, 기본 켜짐)
 
-`faster-whisper` 로 전사할 때 `vad_filter=True` 가 기본으로 걸려, 말이 없는 구간은 전사에서 빼고 실제 말한 구간만 처리합니다. 기본값은 `min_silence_ms: 600`(0.6초 넘게 조용하면 그 구간을 건너뜀)입니다.
+- **faster-whisper**: `vad_filter=True` 가 기본으로 걸려, 말이 없는 구간은 전사에서 빼고 실제 말한 구간만 처리합니다(기본 `min_silence_ms: 600`).
+- **mlx-whisper (v1.9.8)**: Silero VAD 로 찾은 말 구간만 앞뒤 `padding_ms`(250ms) 여백을 붙여 잘라 이어붙인 오디오를 전사하고, 세그먼트 시각을 원본 시각으로 되돌립니다. 말 구간 합이 `min_speech_sec`(0.3초) 미만이면 무음으로 보고 빈 결과로 넘깁니다(→ `_trash`). 말 구간이 `short_route_sec`(3초) 미만인 짧은 발화는 mlx medium 이 약해 faster-whisper 로 전사합니다.
+- **세그먼트 품질·환각 필터(공통)**: `avg_logprob` 하한(`min_avg_logprob`), `no_speech_prob` 가 높을 때의 모호 구간(`ambiguous_avg_logprob`), `compression_ratio`(`max_compression_ratio`), 기호뿐인 세그먼트, 한국어 환각 상투어(신뢰 지표가 약할 때만), 연속 동일문 반복 루프를 거릅니다. 정상 영문 약어(API 510·WPS·PQR·PWHT·UT·PAUT·RT·NDT 등)는 거르지 않습니다.
+- `asr.initial_prompt` 는 비워 두는 게 안전합니다(짧은 클립에서 환각을 키움 — 실측).
 
 - 더 긴 침묵만 건너뛰고 싶으면 `min_silence_ms` 를 올립니다(예: `1000`).
 - 조용한 회의실에서 말끝이 잘리면 `threshold` 를 낮춥니다(0.5 → 0.35).

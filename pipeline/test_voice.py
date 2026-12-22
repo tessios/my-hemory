@@ -469,5 +469,262 @@ class TestV195Status(unittest.TestCase):
             hp._MLX.clear(); hp._MLX.update(old)
 
 
+class TestV198TranscriptionQuality(unittest.TestCase):
+    """v1.9.8 — VAD 구간 자르기·시각 역매핑·세그먼트 품질/환각 필터."""
+
+    def test_vad_regions_pad_merge_clamp(self):
+        import hemory_pipeline as hp
+        raw = [(1.0, 1.2), (1.4, 2.0), (5.0, 5.5)]
+        out = hp._vad_regions_padded(raw, dur=6.0, pad_ms=250, merge_gap_ms=300)
+        # 가까운 두 구간(0.2초 간격)을 합치고(1.0~2.0) 앞뒤 0.25초 패딩 → 0.75~2.25
+        self.assertEqual(len(out), 2)
+        self.assertAlmostEqual(out[0][0], 0.75, places=2)
+        self.assertAlmostEqual(out[0][1], 2.25, places=2)
+        self.assertAlmostEqual(out[1][0], 4.75, places=2)
+        self.assertAlmostEqual(out[1][1], 5.75, places=2)
+        # 끝에 걸친 패딩은 길이로 클램프
+        self.assertEqual(hp._vad_regions_padded([(5.9, 6.0)], dur=6.0, pad_ms=250), [(5.65, 6.0)])
+        # 패딩 뒤 겹치면 하나로 합친다
+        out3 = hp._vad_regions_padded([(1.0, 1.5), (2.0, 2.5)], dur=10.0, pad_ms=400, merge_gap_ms=100)
+        self.assertEqual(len(out3), 1)
+        self.assertAlmostEqual(out3[0][0], 0.6, places=3)
+        self.assertAlmostEqual(out3[0][1], 2.9, places=3)
+        self.assertEqual(hp._vad_regions_padded([], 5.0), [])
+
+    def test_slice_and_timestamp_remap(self):
+        import numpy as np
+        import hemory_pipeline as hp
+        sr = 16000
+        a = np.arange(sr * 10, dtype="float32")   # 10초, 값=샘플 번호
+        regions = [(1.0, 2.0), (4.0, 4.5)]
+        sliced, mapping = hp._slice_audio_regions(a, regions, sr)
+        self.assertEqual(len(sliced), int(1.5 * sr))
+        self.assertEqual(float(sliced[0]), 1.0 * sr)                # 첫 조각은 1초 지점부터
+        self.assertEqual(float(sliced[int(sr * 1.0)]), 4.0 * sr)    # 이어붙인 1초 뒤는 원본 4초 지점
+        self.assertAlmostEqual(hp._map_time_to_orig(0.5, mapping), 1.5, places=3)
+        self.assertAlmostEqual(hp._map_time_to_orig(1.25, mapping), 4.25, places=3)
+        self.assertAlmostEqual(hp._map_time_to_orig(99.0, mapping), 4.5, places=3)   # 끝 넘는 시각은 클램프
+
+    def test_filter_segments_noise_vs_speech(self):
+        import hemory_pipeline as hp
+        raw = [
+            {"start": 0, "end": 2, "text": "oraz póQue", "avg_logprob": -7.396, "no_speech_prob": 0.248,
+             "compression_ratio": 0.58, "temperature": 1.0},
+            {"start": 8.5, "end": 9.8, "text": "아이씨", "avg_logprob": -1.451, "no_speech_prob": 0.449,
+             "compression_ratio": 0.86, "temperature": 0.4},
+            {"start": 15.86, "end": 17.86, "text": "오늘 영상은 여기까지입니다.", "avg_logprob": -0.909,
+             "no_speech_prob": 0.775, "compression_ratio": 0.93, "temperature": 0.0},
+            {"start": 2.0, "end": 3.5, "text": "예...", "avg_logprob": -1.514, "no_speech_prob": 0.246,
+             "compression_ratio": 0.59, "temperature": 0.4},
+            {"start": 4.0, "end": 6.0, "text": "그래가지고", "avg_logprob": -0.963, "no_speech_prob": 0.335,
+             "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 6.0, "end": 9.0, "text": "구독과 좋아요 부탁드립니다", "avg_logprob": -0.3,
+             "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 9.0, "end": 10.0, "text": "API 510, WPS, PQR, PWHT, UT, PAUT, RT, NDT 검토 결과",
+             "avg_logprob": -0.5, "no_speech_prob": 0.2, "compression_ratio": 1.1, "temperature": 0.0},
+            {"start": 10.0, "end": 12.0, "text": "!", "avg_logprob": None, "no_speech_prob": 0.2,
+             "compression_ratio": 0.1, "temperature": 0.0},
+        ]
+        texts = [s["text"] for s in hp._filter_whisper_segments(raw, {"asr": {}})]
+        self.assertIn("예...", texts)      # 짧은 실제 발화(낮은 신뢰지만 no_speech 낮음)는 살린다
+        self.assertIn("그래가지고", texts)
+        self.assertIn("구독과 좋아요 부탁드립니다", texts)   # 신뢰 지표가 높으면 문구만으로 자르지 않는다
+        self.assertIn("API 510, WPS, PQR, PWHT, UT, PAUT, RT, NDT 검토 결과", texts)   # 정상 영문 약어 보존
+        self.assertNotIn("oraz póQue", texts)
+        self.assertNotIn("아이씨", texts)
+        self.assertNotIn("오늘 영상은 여기까지입니다.", texts)
+        self.assertNotIn("!", texts)
+
+    def test_filter_loops_symbols_scripts_and_repeats(self):
+        import hemory_pipeline as hp
+        raw = [
+            {"start": 0, "end": 3, "text": "이는 어떻게 말하지?", "avg_logprob": -0.4, "no_speech_prob": 0.2,
+             "compression_ratio": 8.25, "temperature": 0.0},
+            {"start": 0, "end": 2, "text": "рез 팀처럼", "avg_logprob": -5.4, "no_speech_prob": 0.3,
+             "compression_ratio": 0.6, "temperature": 0.4},
+            {"start": 1, "end": 2, "text": "네", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 2, "end": 3, "text": "네", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 3, "end": 4, "text": "네", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 4, "end": 5, "text": "...", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 5, "end": 6, "text": "哔哩哔哩", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+        ]
+        segs = hp._filter_whisper_segments(raw, {"asr": {}}, language="ko")
+        self.assertEqual([s["text"] for s in segs], ["네", "네"])   # 연속 동일문은 3번째부터 버림
+        self.assertEqual([s["i"] for s in segs], [0, 1])
+
+    def test_filter_vad_overlap(self):
+        import hemory_pipeline as hp
+        raw = [
+            {"start": 15, "end": 19, "text": "다음 영상에서 만나요", "avg_logprob": -0.4, "no_speech_prob": 0.2,
+             "compression_ratio": 1.0, "temperature": 0.0},
+            {"start": 4.6, "end": 5.9, "text": "여기가 매기티가 가장", "avg_logprob": -1.03, "no_speech_prob": 0.44,
+             "compression_ratio": 1.0, "temperature": 0.0},
+        ]
+        segs = hp._filter_whisper_segments(raw, {"asr": {}}, regions=[(4.37, 6.15), (7.06, 9.96)])
+        self.assertEqual([s["text"] for s in segs], ["여기가 매기티가 가장"])
+
+    def test_transcribe_mlx_vad_slice_maps_time_and_filters(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 10, dtype="float32")
+        calls = {}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                calls["len"] = len(a)
+                calls["kw"] = kw
+                return {"language": "ko", "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "유수분리기 누출 점검", "avg_logprob": -0.4,
+                     "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+                    {"start": 1.0, "end": 2.0, "text": "잡음 문장", "avg_logprob": -5.0,
+                     "no_speech_prob": 0.2, "compression_ratio": 1.0, "temperature": 0.4},
+                ]}
+
+        regs = [(3.0, 4.0), (7.0, 8.0)]
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": int(x[0] * sampling_rate), "end": int(x[1] * sampling_rate)} for x in regs]
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True, "short_route_sec": 0.0}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            # 말 구간 1초+1초, 앞뒤 0.25초 패딩 → 이어붙인 오디오는 1.5초 × 2 = 3초
+            self.assertAlmostEqual(calls["len"] / sr, 3.0, places=2)
+            self.assertEqual(calls["kw"]["temperature"], (0.0, 0.2, 0.4))
+            self.assertEqual(calls["kw"]["condition_on_previous_text"], False)
+            self.assertEqual(calls["kw"]["compression_ratio_threshold"], 2.4)
+            self.assertEqual(len(res["segments"]), 1)
+            self.assertEqual(res["segments"][0]["text"], "유수분리기 누출 점검")
+            self.assertAlmostEqual(res["segments"][0]["start"], 2.75, places=2)   # 3.0-0.25(패딩) → 원본 시각
+            self.assertEqual(res["engine"]["vad"], "filter")
+            self.assertAlmostEqual(res["engine"]["speech_sec"], 2.0, places=2)
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_transcribe_mlx_skips_when_speech_too_short(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 5, dtype="float32")
+        hit = {"called": False}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                hit["called"] = True
+                return {"segments": []}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": 100, "end": 100 + int(0.1 * sampling_rate)}]   # 0.1초 < min_speech_sec 0.3
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertFalse(hit["called"], "말이 거의 없으면 Whisper 를 부르지 않는다")
+            self.assertEqual(res["segments"], [])
+            self.assertEqual(res["language"], "ko")
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_transcribe_whisper_routes_short_speech_to_faster(self):
+        from unittest import mock
+        import hemory_pipeline as hp
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": object(), "failed": False, "fails": 0})
+            with mock.patch.object(hp, "whisper_backend", return_value="mlx"), \
+                 mock.patch.object(hp, "transcribe_mlx", side_effect=hp._RouteToFaster(1.2)), \
+                 mock.patch.object(hp, "_transcribe_faster", return_value={"segments": [{"i": 0, "start": 0.0, "end": 1.0, "speaker": "", "text": "인이야"}]}) as mf:
+                res = hp.transcribe_whisper(b"x", {"asr": {}}, "x.m4a")
+            mf.assert_called_once()
+            self.assertEqual(res["segments"][0]["text"], "인이야")
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_faster_path_uses_common_filter(self):
+        import types
+        from unittest import mock
+        import hemory_pipeline as hp
+
+        class Seg:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class FakeModel:
+            def transcribe(self, src, **kw):
+                return iter([
+                    Seg(start=0.0, end=1.0, text="인이야", avg_logprob=-1.377, no_speech_prob=0.085, compression_ratio=0.5, temperature=0.0),
+                    Seg(start=1.0, end=2.0, text="잡음", avg_logprob=-5.0, no_speech_prob=0.4, compression_ratio=0.5, temperature=1.0),
+                ]), types.SimpleNamespace(language="ko")
+
+        with mock.patch.object(hp, "_whisper_model", return_value=FakeModel()):
+            res = hp._transcribe_faster(b"x", hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": False}}}), "x.m4a")
+        self.assertEqual([s["text"] for s in res["segments"]], ["인이야"])
+
+
+class TestV198SummaryQuality(unittest.TestCase):
+    """v1.9.8 — 요약 프롬프트·후처리 정리·긴 전사문 구간 요약."""
+
+    def test_finalize_summary_cleans_fillers_and_keywords(self):
+        import hemory_pipeline as hp
+        j = {"title": " 주먹밥 멕시코와 손톱 메모 ", "type": "weird", "one_line": " 짧은 메모입니다 ",
+             "bullets": ["주먹밥 멕시코 언급", "손톱 및 '진짜Ja tu' 언급", "누출 원인은 볼트 체결 불량이었다."],
+             "agenda": ["안건1"], "decisions": [],
+             "actions": [{"owner": "", "task": "정리해서 올리기", "due": ""}, {"task": " "}],
+             "keywords": ["진짜", "Ja tu", "이거", "API 510", "WPS", "wps", "메모", "누출", "48", "a"]}
+        out = hp._finalize_summary(j)
+        self.assertEqual(out["title"], "주먹밥 멕시코와 손톱 메모")
+        self.assertEqual(out["type"], "etc")
+        self.assertEqual(out["bullets"], ["누출 원인은 볼트 체결 불량이었다."])
+        self.assertEqual(len(out["actions"]), 1)
+        self.assertEqual(out["keywords"], ["API 510", "WPS", "누출", "48"])
+
+    def test_low_content_keeps_empty_bullets(self):
+        import hemory_pipeline as hp
+        out = hp._finalize_summary({"title": "t", "one_line": "내용이 거의 없는 짧은 발화입니다.", "bullets": [], "keywords": []})
+        self.assertEqual(out["bullets"], [])
+
+    def test_prompt_forbids_filler_and_stopword_keywords(self):
+        import hemory_pipeline as hp
+        p = hp.SUMMARY_PROMPT.format(n=1, transcript="x")
+        self.assertIn("언급", p)            # '~언급' 금지 규칙
+        self.assertIn("불용어", p)
+        self.assertIn("API 510", p)         # 기술 약어 보존 예시
+
+    def test_summarize_chunks_long_transcript(self):
+        import json as _json
+        from unittest import mock
+        import hemory_pipeline as hp
+        segs = [{"start": i * 10.0, "end": i * 10.0 + 8, "text": "가" * 100, "speaker": ""} for i in range(40)]
+        calls = []
+
+        def fake_gen(parts, cfg, json_mode=False, model=None):
+            calls.append(parts[0]["text"])
+            return _json.dumps({"title": "긴 회의", "type": "meeting", "one_line": "요약", "bullets": ["핵심1"],
+                                "decisions": ["결정1"], "actions": [], "keywords": ["WPS"]}, ensure_ascii=False)
+
+        cfg = hp.deep_merge(hp.DEFAULTS, {"summary": {"max_chars": 1500}})
+        with mock.patch.object(hp, "gemini_generate", side_effect=fake_gen), \
+             mock.patch.object(hp.time, "sleep", lambda s: None):
+            out = hp.summarize(segs, cfg)
+        self.assertGreater(len(calls), 2)                 # 구간별 호출 + 최종 병합 호출
+        self.assertIn("구간 1/", calls[0])
+        self.assertIn("구간별로 먼저 정리한 메모", calls[-1])
+        self.assertEqual(out["title"], "긴 회의")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
