@@ -711,13 +711,34 @@ class TestV198TranscriptionQuality(unittest.TestCase):
             cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True}}})
             with mock.patch("faster_whisper.decode_audio", return_value=audio), \
                  mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
-                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
-            self.assertFalse(hit["called"], "흩어진 소리 조각은 Whisper·faster-whisper 어느 쪽도 부르지 않는다")
-            self.assertEqual(res["segments"], [])
-            self.assertEqual(res["engine"]["noise_bursts"], 3)
+                with self.assertRaises(hp._RouteToFaster) as cm:
+                    hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertFalse(hit["called"], "mlx 는 부르지 않고 faster-whisper 엄격 필터 판정으로 넘긴다")
+            self.assertTrue(cm.exception.noise_suspect)
         finally:
             hp._MLX.clear()
             hp._MLX.update(old)
+
+    def test_noise_suspect_route_uses_strict_filter(self):
+        import types
+        from unittest import mock
+        import hemory_pipeline as hp
+
+        class Seg:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class FakeModel:
+            def transcribe(self, src, **kw):
+                return iter([Seg(start=4.62, end=9.60, text="아이고, 뭐 되는 거지 이거?", avg_logprob=-1.154,
+                                 no_speech_prob=0.174, compression_ratio=0.82, temperature=0.4)]), types.SimpleNamespace(language="ko")
+
+        cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": False}}})
+        with mock.patch.object(hp, "_whisper_model", return_value=FakeModel()):
+            loose = hp._transcribe_faster(b"x", cfg, "x.m4a")
+            strict = hp._transcribe_faster(b"x", cfg, "x.m4a", strict_noise=True)
+        self.assertEqual(len(loose["segments"]), 1)      # 보통 필터(-1.3)에서는 통과
+        self.assertEqual(strict["segments"], [], "잡음 의심 라우팅은 avg_logprob 하한 -1.0 의 엄격 필터를 쓴다")
 
     def test_transcribe_whisper_routes_short_speech_to_faster(self):
         from unittest import mock
@@ -730,7 +751,14 @@ class TestV198TranscriptionQuality(unittest.TestCase):
                  mock.patch.object(hp, "_transcribe_faster", return_value={"segments": [{"i": 0, "start": 0.0, "end": 1.0, "speaker": "", "text": "인이야"}]}) as mf:
                 res = hp.transcribe_whisper(b"x", {"asr": {}}, "x.m4a")
             mf.assert_called_once()
+            self.assertFalse(mf.call_args.kwargs.get("strict_noise"))
             self.assertEqual(res["segments"][0]["text"], "인이야")
+            # 잡음 의심 라우팅은 strict_noise=True 로 faster 경로에 전달
+            with mock.patch.object(hp, "whisper_backend", return_value="mlx"), \
+                 mock.patch.object(hp, "transcribe_mlx", side_effect=hp._RouteToFaster(1.0, noise_suspect=True)), \
+                 mock.patch.object(hp, "_transcribe_faster", return_value={"segments": []}) as mf2:
+                hp.transcribe_whisper(b"x", {"asr": {}}, "x.m4a")
+            self.assertTrue(mf2.call_args.kwargs.get("strict_noise"))
         finally:
             hp._MLX.clear()
             hp._MLX.update(old)
@@ -772,6 +800,23 @@ class TestV198SummaryQuality(unittest.TestCase):
         self.assertEqual(out["bullets"], ["누출 원인은 볼트 체결 불량이었다."])
         self.assertEqual(len(out["actions"]), 1)
         self.assertEqual(out["keywords"], ["API 510", "WPS", "누출", "48"])
+
+    def test_low_content_regex_is_anchored(self):
+        import hemory_pipeline as hp
+        self.assertTrue(hp._LOW_CONTENT_RE.search("내용이 거의 없는 짧은 발화입니다."))
+        self.assertFalse(hp._LOW_CONTENT_RE.search("변경 내용이 없어 기존 WPS 유지를 결정했습니다"))
+
+    def test_map_seg_bounds_ignores_skimming_chunk(self):
+        import hemory_pipeline as hp
+        mapping = [(0.0, 1.0, 10.0, 11.0), (1.0, 3.0, 20.0, 22.0), (3.0, 4.0, 30.0, 31.0)]
+        # 1.2~3.01: 청크2 1.8초(채택), 청크3 은 0.01초 스침(버림) → 끝을 청크2 끝(22.0)으로 클램프
+        st, en = hp._map_seg_bounds(1.2, 3.01, mapping)
+        self.assertAlmostEqual(st, 20.2, places=2)
+        self.assertAlmostEqual(en, 22.0, places=2)
+        # 넓게 걸친 세그먼트
+        st3, en3 = hp._map_seg_bounds(0.5, 3.5, mapping)
+        self.assertAlmostEqual(st3, 10.5, places=2)
+        self.assertAlmostEqual(en3, 30.5, places=2)
 
     def test_finalize_keeps_real_facts_and_tech_keywords(self):
         import hemory_pipeline as hp

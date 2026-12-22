@@ -938,11 +938,12 @@ def _temp_tuple(v):
 
 # ─────────────────────────────── 전사 품질·환각 필터 (v1.9.8)
 class _RouteToFaster(RuntimeError):
-    """짧은 발화는 faster-whisper 가 더 정확해 그 경로로 보낸다는 내부 신호."""
+    """짧은 발화(또는 잡음 의심 조각)는 faster-whisper 가 더 정확해 그 경로로 보낸다는 내부 신호."""
 
-    def __init__(self, speech_sec: float):
+    def __init__(self, speech_sec: float, noise_suspect: bool = False):
         super().__init__(f"short speech {speech_sec:.2f}s")
         self.speech_sec = speech_sec
+        self.noise_suspect = noise_suspect
 
 
 _ALNUM_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]")
@@ -1028,6 +1029,28 @@ def _map_time_to_orig(t: float, mapping, is_end: bool = False) -> float:
     return mapping[-1][3] if mapping else float(t)
 
 
+def _map_seg_bounds(st: float, en: float, mapping):
+    """세그먼트 [st, en](이어붙인 축)을 원본 시각으로 — 청크와 0.15초 이상 겹치는 첫·마지막 청크로 끝을 잡는다.
+
+    경계를 스칠 뿐인 반대편 청크(겹침 <0.15초)로 끝이 튀어 긴 침묵이 끼는 것을 막는다.
+    """
+    if en < st:
+        en = st
+    pieces = []
+    for c0, c1, o0, o1 in mapping:
+        a = max(st, c0)
+        b = min(en, c1)
+        if b - a >= 0.15:
+            pieces.append((a, b, c0, c1, o0, o1))
+    if not pieces:
+        return _map_time_to_orig(st, mapping), _map_time_to_orig(en, mapping, is_end=True)
+    a, b, c0, c1, o0, o1 = pieces[0]
+    st2 = o0 + max(0.0, a - c0)
+    a, b, c0, c1, o0, o1 = pieces[-1]
+    en2 = o0 + min(b - c0, c1 - c0)
+    return st2, max(st2, en2)
+
+
 def _overlap_sec(a0: float, a1: float, regions) -> float:
     return sum(max(0.0, min(a1, b) - max(a0, a)) for a, b in (regions or []))
 
@@ -1074,6 +1097,8 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
             dur = max(0.001, en - st)
             if _overlap_sec(st, en, regions) < min(0.10, dur * 0.25):
                 continue
+        if temp is not None and temp >= 0.8 and alp < -1.0:
+            continue                        # 고온 샘플링 폴백의 저신뢰 세그먼트
         weak = (nsp is not None and nsp >= 0.5) or alp < -0.8 or (temp is not None and temp > 0.0)
         if weak and ko and _KO_HALLUCINATION_RE.search(text):
             continue
@@ -1149,10 +1174,16 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
                 bursts = len(raw_regions)
                 max_burst = max((b - x) for x, b in raw_regions) if raw_regions else 0.0
                 if bursts >= 2 and max_burst < 0.8 and speech_sec < 2.0:
-                    log(f"  · 흩어진 짧은 소리 조각({bursts}토막·최대 {max_burst:.2f}초) → 잡음으로 건너뜀")
-                    return {"segments": [], "language": language,
-                            "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "filter",
-                                       "speech_sec": round(speech_sec, 2), "noise_bursts": bursts}}
+                    # 전사해 보기 전에 버리지 않는다 — "네 … API 510 … 확인" 같은 짧은 정상 메모를 지키기 위해
+                    # faster-whisper 로 보내되 잡음 의심용으로 더 엄격한 품질 필터를 건다(_transcribe_faster strict_noise).
+                    log(f"  · 흩어진 짧은 소리 조각({bursts}토막·최대 {max_burst:.2f}초) → 잡음 의심, faster-whisper 엄격 필터로 판정")
+                    try:
+                        import faster_whisper  # noqa: F401
+                        raise _RouteToFaster(speech_sec, noise_suspect=True)
+                    except ImportError:
+                        return {"segments": [], "language": language,
+                                "engine": {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": "filter",
+                                           "speech_sec": round(speech_sec, 2), "noise_bursts": bursts}}
                 if speech_sec < _to_float(vad_cfg.get("short_route_sec"), 15.0):
                     try:
                         import faster_whisper  # noqa: F401
@@ -1213,8 +1244,7 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
         def _mapped(segs_cat):
             out = []
             for r in segs_cat:
-                st2 = _map_time_to_orig(float(r["start"]), mapping, is_end=False)
-                en2 = _map_time_to_orig(float(r["end"]), mapping, is_end=True)
+                st2, en2 = _map_seg_bounds(float(r["start"]), float(r["end"]), mapping)
                 out.append({"i": len(out), "start": round(st2, 2), "end": round(max(st2, en2), 2),
                             "speaker": "", "text": r.get("text", "")})
             return out
@@ -1267,8 +1297,20 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             tmp.close()
 
 
-def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
-    """기존 faster-whisper(CPU int8) 경로 — vad_filter 로 비음성 구간을 먼저 뺀 뒤 전사하고 공통 필터를 적용한다."""
+def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio", strict_noise: bool = False) -> dict:
+    """기존 faster-whisper(CPU int8) 경로 — vad_filter 로 비음성 구간을 먼저 뺀 뒤 전사하고 공통 필터를 적용한다.
+
+    strict_noise=True: 흩어진 소리 조각으로 잡음 의심 판정된 짧은 파일 — 진짜 정상 메모면 통과하고
+    잡음 환각이면 떨어지도록 통과 기준을 조인 필터 설정(avg_logprob 하한 -1.0)을 쓴다.
+    """
+    fcfg = cfg
+    if strict_noise:
+        import copy
+        fcfg = copy.deepcopy(cfg)
+        a0 = dict(fcfg.get("asr") or {})
+        a0["min_avg_logprob"] = -1.0
+        a0["ambiguous_avg_logprob"] = -1.0
+        fcfg["asr"] = a0
     try:
         model = _whisper_model(cfg)
     except ImportError:
@@ -1318,7 +1360,7 @@ def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
                         "no_speech_prob": getattr(s, "no_speech_prob", None),
                         "compression_ratio": getattr(s, "compression_ratio", None),
                         "temperature": getattr(s, "temperature", None)})
-        segs = _filter_whisper_segments(raw, cfg, language=a.get("language") or "ko")
+        segs = _filter_whisper_segments(raw, fcfg, language=a.get("language") or "ko")
         eff = _WHISPER.get("effective") or {"device": a["whisper_device"], "compute_type": a["whisper_compute"]}
         return {"segments": segs, "language": getattr(info, "language", None) or a.get("language") or "ko",
                 "engine": {"asr": f"faster-whisper/{a['whisper_model']}", "device": eff.get("device", a["whisper_device"]),
@@ -1341,7 +1383,7 @@ def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             log(f"  · 짧은 발화({e.speech_sec:.1f}초) → faster-whisper 로 전사")
             _unload_mlx_model()
             try:
-                return _transcribe_faster(path_or_bytes, cfg, name)
+                return _transcribe_faster(path_or_bytes, cfg, name, strict_noise=bool(getattr(e, "noise_suspect", False)))
             finally:
                 _WHISPER.pop("model", None)
                 _WHISPER.pop("key", None)
@@ -1594,7 +1636,7 @@ _FILLER_BULLET_RE = re.compile(
     r"^[\"'“”‘’]?(.{1,24}?)(?:을|를|에\s*대해|에\s*관해|에\s*대한)?\s*언급(?:됨|되었|되었다|함|했습니다|했다|한\s*내용)?[.!]?$")
 _FILLER_CHECK_RE = re.compile(r"^.{0,22}\s*내용이?\s*(?:확인|기록)됨[.!]?$")
 _KW_ALLOWED_RE = re.compile(r"^[\w\uac00-\ud7a3][\w\uac00-\ud7a3 .·\-/+&()]*$")
-_LOW_CONTENT_RE = re.compile(r"내용이\s*(?:거의\s*)?없|짧은\s*(?:발화|응답|감탄)")
+_LOW_CONTENT_RE = re.compile(r"^\s*내용이\s*(?:거의\s*)?없는\s*(?:짧은\s*)?(?:발화|응답|녹음|메모)")
 
 
 def _transcript_text(segs: list[dict]) -> str:
