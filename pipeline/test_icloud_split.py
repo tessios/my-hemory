@@ -226,6 +226,43 @@ class TestICloudPickup(unittest.TestCase):
         self.assertEqual(self.be.upload_calls[0], f"20261222-1130_work_abc-{hashlib.md5(data).hexdigest()[:6]}.m4a")
         self.assertFalse(p.exists())
 
+    def test_dup_verified_meta_failure_never_deletes(self):
+        data = b"voice-memo-bytes-0123456789" * 8
+        p = self.put("20261222-1130_work_abc.m4a", data)
+
+        class BadDupBe(FakeBe):
+            def find_identical(self, name, md5, size):
+                return {"id": "old", "name": name, "size": size + 1, "md5": md5, "trashed": False}
+
+        be = BadDupBe()
+        hi.pickup_once(be, self.cfg, now=self.t0, log=None)
+        st = hi.pickup_once(be, self.cfg, now=self.t0 + 16, log=None)
+        self.assertEqual(st["failed"], 1, "중복 판정 메타가 검증을 못 넘으면 실패로 센다")
+        self.assertEqual(st["deleted"], 0)
+        self.assertEqual(st["duplicate"], 0)
+        self.assertTrue(p.exists(), "검증 실패한 중복 판정으로는 절대 지우지 않는다")
+
+    def test_suffixed_duplicate_is_not_reuploaded_next_tick(self):
+        # 이름만 같은 다른 파일이 있고 삭제 옵션이 꺼져 있으면, 해시 꼬리로 한 번 올린 뒤
+        # 다음 틱에는 그 이름을 중복으로 찾아 다시 올리지 않는다(무한 업로드 방지).
+        self.be.files["other"] = {"name": "20261222-1130_work_abc.m4a", "size": 5, "md5": "f" * 32, "trashed": False}
+        self.cfg["icloud"]["delete_after_verify"] = False
+        data = b"new-different-content"
+        self.put("20261222-1130_work_abc.m4a", data)
+        self.pick(self.t0)
+        st1 = self.pick(self.t0 + 16)
+        self.assertEqual((st1["uploaded"], st1["deleted"]), (1, 0))
+        st2 = self.pick(self.t0 + 32)
+        self.assertEqual(st2["uploaded"], 0, "해시 꼬리 이름을 같은 파일로 다시 인식해야 한다")
+        self.assertEqual(st2["duplicate"], 1)
+        self.assertEqual(len(self.be.upload_calls), 1)
+
+    def test_dup_scope_folders_exclude_trash_and_state(self):
+        self.assertTrue(hp._is_dup_scope_folder("_inbox", "_inbox"))
+        self.assertTrue(hp._is_dup_scope_folder("2026-12", "_inbox"))
+        self.assertFalse(hp._is_dup_scope_folder("_trash", "_inbox"))
+        self.assertFalse(hp._is_dup_scope_folder("_state", "_inbox"))
+
     # ── 옵션·경계 ───────────────────────────────────────────
     def test_delete_disabled_keeps_local_copy(self):
         self.cfg["icloud"]["delete_after_verify"] = False
@@ -358,7 +395,7 @@ class TestSplitFFmpeg(unittest.TestCase):
         bounds = hs.plan_split_bounds(40, part_sec=30, threshold_sec=35)
         with self.assertRaises(hs.SplitError):
             hs.split_audio(FFMPEG, src, self.root / "bad", bounds,
-                           dt.datetime(2026, 12, 22, 11, 0, 0), verify_tol=0.00001)
+                           dt.datetime(2026, 12, 22, 11, 0, 0), verify_tol=-1)
 
     def test_short_audio_not_split(self):
         src = self.root / "short.m4a"
@@ -405,6 +442,34 @@ class TestSplitFFmpeg(unittest.TestCase):
         # 원본은 _inbox 에서 _trash 로(복원 가능) — 기존 드라이브 파일이 아니라 이번 원본 하나만
         self.assertFalse(src.exists())
         self.assertTrue((root / "_trash" / "20261222-113045_work_long.m4a").exists())
+        # 이미 처리된 조각을 다시 불러와도(from_inbox 여도) 월 폴더 오디오를 휴지통으로 옮기면 안 된다
+        p1 = month / "20261222-113045_memo_part1.m4a"
+        it = {"name": p1.name, "base": p1.stem, "path": p1, "size": p1.stat().st_size,
+              "created": hp.now_local(), "from_inbox": True, "_split_part": True}
+        self.assertIsNone(hp.process_one(be, it, cfg))
+        self.assertTrue(p1.exists(), "재시도 때 조각 오디오가 _trash 로 가면 안 된다")
+
+    def test_split_failure_limit_falls_back_to_whole_file(self):
+        src = self.root / "long40.m4a"
+        _make_audio(src, 40)
+        (self.root / "_inbox").mkdir(exist_ok=True)
+        be = hp.LocalBackend(str(self.root)); be.cfg = _split_cfg()
+        it = {"name": "20261222-1130_work_long40.m4a", "base": "20261222-1130_work_long40",
+              "path": src, "size": src.stat().st_size, "from_inbox": True}
+        data = src.read_bytes()
+        orig = hs.split_audio
+        hs.split_audio = lambda *a, **k: (_ for _ in ()).throw(hs.SplitError("boom"))
+        hp._SPLIT_FAILS.clear()
+        try:
+            with self.assertRaises(hp.TransientError):
+                hp.try_split_item(be, it, _split_cfg(), data)
+            with self.assertRaises(hp.TransientError):
+                hp.try_split_item(be, it, _split_cfg(), data)
+            self.assertIsNone(hp.try_split_item(be, it, _split_cfg(), data),
+                              "3회 연속 실패하면 분할을 건너뛰고 통파일로 처리(무한 루프 방지)")
+        finally:
+            hs.split_audio = orig
+            hp._SPLIT_FAILS.clear()
 
 
 class TestRunOnceICloudLocal(unittest.TestCase):

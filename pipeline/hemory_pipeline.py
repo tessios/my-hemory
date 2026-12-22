@@ -69,6 +69,10 @@ class TransientError(RuntimeError):
     """일시 오류(분할 검증 실패 등) — 실패 횟수를 늘려 휴지통으로 보내지 않고 다음 회차에 다시 시도한다."""
 
 
+_SPLIT_FAILS: dict[str, int] = {}      # 파일별 연속 분할 실패 횟수 — 3회면 분할을 건너뛰거나 원래 예외로
+SPLIT_MAX_FAILS = 3
+
+
 class AudioDecodeError(RuntimeError):
     """오디오 자체를 풀지 못함(깨진 파일 등) — 모델/백엔드 실패와 구분한다."""
 
@@ -378,6 +382,16 @@ def _file_md5(path) -> str:
 def _q_escape(s: str) -> str:
     """Drive 검색 쿼리 문자열 안의 작은따옴표·역슬래시를 이스케이프한다."""
     return str(s).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _is_dup_scope_folder(name: str, inbox: str = "_inbox") -> bool:
+    """중복(=이미 전사된 녹음) 확인 범위에 넣을 폴더인가 — `_inbox` 와 월 폴더(YYYY-MM)만.
+
+    `_trash`·`_state` 는 넣지 않는다: 휴지통에 있던 사본과 해시가 같다고 해서 새 iCloud 녹음을
+    건너뛰고 지워 버리면 안 되고, 상태 파일과도 비교할 이유가 없다.
+    """
+    n = str(name or "")
+    return n == inbox or bool(re.match(r"^\d{4}-\d{2}$", n))
 
 
 # ─────────────────────────────────────────── 저장소 백엔드
@@ -700,16 +714,13 @@ class DriveBackend:
         self._req("PATCH", f"{self.API}/files/{file_id}", json.dumps({"trashed": True}).encode(),
                   {"Content-Type": "application/json"})
 
-    def _child_folder_ids(self) -> list[str]:
-        cache = getattr(self, "_child_ids_cache", None)
-        if cache is not None:
-            return cache
+    def _allowed_dup_folder_ids(self) -> list[str]:
+        """중복 확인을 허용할 폴더 id — `_inbox` 와 월 폴더(YYYY-MM)만(_trash·_state 제외)."""
         q = (f"'{self.root()}' in parents and mimeType = 'application/vnd.google-apps.folder' "
              "and trashed = false")
-        j = self._req("GET", f"{self.API}/files?q={urllib.parse.quote(q)}&fields=files(id)&pageSize=1000")
-        ids = [f["id"] for f in (j.get("files") or [])]
-        self._child_ids_cache = ids
-        return ids
+        j = self._req("GET", f"{self.API}/files?q={urllib.parse.quote(q)}&fields=files(id,name)&pageSize=1000")
+        inbox = self.cfg.get("inbox", "_inbox")
+        return [f["id"] for f in (j.get("files") or []) if _is_dup_scope_folder(f.get("name", ""), inbox)]
 
     def find_identical(self, name: str, md5: str, size: int) -> dict | None:
         """Hemory-개인녹음 루트 아래(_inbox·월 폴더)에 같은 이름·같은 md5(size 도 같음) 파일이 있나."""
@@ -726,22 +737,29 @@ class DriveBackend:
     def _named_files(self, name: str) -> list[dict]:
         q = (f"name = '{_q_escape(name)}' and trashed = false "
              "and mimeType != 'application/vnd.google-apps.folder'")
-        j = self._req("GET", f"{self.API}/files?q={urllib.parse.quote(q)}"
-                             "&fields=files(id,name,size,md5Checksum,parents)&pageSize=100")
-        files = j.get("files") or []
-        if not files:
+        allowed = set(self._allowed_dup_folder_ids())
+        if not allowed:
             return []
-        allowed = set(self._child_folder_ids())
         out = []
-        for f in files:
-            if not any(p in allowed for p in (f.get("parents") or [])):
-                continue
-            try:
-                fsz = int(f.get("size") or 0)
-            except Exception:
-                continue
-            out.append({"id": f["id"], "name": f["name"], "size": fsz,
-                        "md5": (f.get("md5Checksum") or "").lower(), "trashed": False})
+        page = None
+        for _ in range(10):                      # pageSize 200 × 최대 10페이지까지 이름 후보를 훑는다
+            url = (f"{self.API}/files?q={urllib.parse.quote(q)}"
+                   "&fields=nextPageToken,files(id,name,size,md5Checksum,parents)&pageSize=200")
+            if page:
+                url += f"&pageToken={urllib.parse.quote(page)}"
+            j = self._req("GET", url)
+            for f in (j.get("files") or []):
+                if not any(p in allowed for p in (f.get("parents") or [])):
+                    continue
+                try:
+                    fsz = int(f.get("size") or 0)
+                except Exception:
+                    continue
+                out.append({"id": f["id"], "name": f["name"], "size": fsz,
+                            "md5": (f.get("md5Checksum") or "").lower(), "trashed": False})
+            page = j.get("nextPageToken")
+            if not page:
+                break
         return out
 
 
@@ -1294,7 +1312,7 @@ def _tidy_duplicate(be, item: dict, cfg: dict, month) -> str:
       · 월 폴더에 같은 이름 오디오가 없으면 → 월 폴더로 옮긴다(제자리 찾기).
       · 이미 있으면 → 중복 사본이므로 `_trash` 로 보낸다(드라이브 휴지통 30일 복원 가능).
     """
-    if not item.get("from_inbox"):
+    if item.get("_split_part") or not item.get("from_inbox"):
         return ""
     try:
         names = {a["name"] for a in be.list_audio(month)}
@@ -1330,22 +1348,47 @@ def resolve_split_start(item: dict, data: bytes, name: str, total_dur: float) ->
 
 
 def _ensure_part_audio(be, month, pname: str, pbase: str, pdata: bytes) -> dict:
-    """분할 조각 오디오를 월 폴더에 두고(이미 있으면 재사용) process_one 이 쓸 item 을 만든다."""
+    """분할 조각 오디오를 월 폴더에 둔다(같은 이름·같은 내용이면 재사용).
+
+    같은 이름의 파일이 이미 있는데 내용이 다르면(다른 긴 녹음이 같은 시작 초에 겹친 경우 등)
+    조각 이름에 해시 6자를 붙여 올린다 — 기존 조각을 덮어쓰거나 새 원본을 버리지 않는다.
+    """
     now = now_local()
+    md5 = hashlib.md5(pdata).hexdigest()
+    suffix = Path(pname).suffix
+    cands = [(pname, pbase), (f"{pbase}-{md5[:6]}{suffix}", f"{pbase}-{md5[:6]}")]
     if be.kind == "local":
-        dest = Path(month) / pname
-        if not dest.exists() or dest.stat().st_size != len(pdata):
+        for nm, b in cands:
+            dest = Path(month) / nm
+            if dest.exists():
+                try:
+                    if dest.stat().st_size == len(pdata):
+                        return {"name": nm, "base": b, "path": dest, "size": len(pdata),
+                                "created": now, "modified": now, "from_inbox": True, "_split_part": True}
+                except Exception:
+                    pass
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(pdata)
-        return {"name": pname, "base": pbase, "path": dest, "size": len(pdata),
-                "created": now, "modified": now, "from_inbox": True, "_split_part": True}
-    fid = be._find_file(pname, month)
-    if not fid:
-        fid = be._upload(month, pname, pdata, mimetypes.guess_type(pname)[0] or "audio/mp4")
-    fp = be.fingerprint(fid)
-    return {"name": pname, "base": pbase, "id": fid, "folder_id": month,
-            "size": int(fp.get("size") or len(pdata)), "created": now, "modified": now,
-            "from_inbox": True, "_split_part": True}
+            return {"name": nm, "base": b, "path": dest, "size": len(pdata),
+                    "created": now, "modified": now, "from_inbox": True, "_split_part": True}
+        raise RuntimeError(f"분할 조각을 저장하지 못했습니다: {pname}")
+    for nm, b in cands:
+        fid = be._find_file(nm, month)
+        if fid:
+            fp = be.fingerprint(fid)
+            fmd5 = (fp.get("md5") or "").lower()
+            if int(fp.get("size") or 0) == len(pdata) and (not fmd5 or fmd5 == md5):
+                return {"name": nm, "base": b, "id": fid, "folder_id": month,
+                        "size": int(fp.get("size") or len(pdata)), "created": now, "modified": now,
+                        "from_inbox": True, "_split_part": True}
+            continue                              # 내용이 다른 동명 파일 — 덮어쓰지 않고 다음 이름으로
+        fid = be._upload(month, nm, pdata, mimetypes.guess_type(nm)[0] or "audio/mp4")
+        fp = be.fingerprint(fid)
+        return {"name": nm, "base": b, "id": fid, "folder_id": month,
+                "size": int(fp.get("size") or len(pdata)), "created": now, "modified": now,
+                "from_inbox": True, "_split_part": True}
+    raise RuntimeError(f"분할 조각을 저장하지 못했습니다: {pname}")
 
 
 def _patch_split_record(be, month, pbase: str, info: dict) -> None:
@@ -1365,6 +1408,8 @@ def try_split_item(be, item: dict, cfg: dict, data: bytes) -> str | None:
 
     반환: 첫 조각 base(분할해서 처리했음) / None(분할 대상 아님 → 통파일로 계속).
     분할·조각 처리 실패는 TransientError — 원본은 그대로 두고 다음 회차에 다시 시도한다.
+    3회 연속 실패하면 분할을 건너뛰고 통파일로 처리하거나(또는 원래 예외를 올려) 무한 루프를 막는다.
+    AuthError·AudioDecodeError 는 그대로 올려 기존 인증 처리·실패 카운터(3회→휴지통)를 탄다.
     """
     from hemory_split import (SPLIT_MIN_TAIL_SEC, SPLIT_PART_SEC, SPLIT_THRESHOLD_SEC, SplitError,
                               find_ffmpeg, plan_split_bounds, probe_duration, split_audio)
@@ -1394,6 +1439,12 @@ def try_split_item(be, item: dict, cfg: dict, data: bytes) -> str | None:
         try:
             parts = split_audio(ffmpeg, src, tmpdir / "parts", bounds, started, log=log)
         except SplitError as e:
+            n_fail = _SPLIT_FAILS.get(name, 0) + 1
+            _SPLIT_FAILS[name] = n_fail
+            if n_fail >= SPLIT_MAX_FAILS:
+                _SPLIT_FAILS.pop(name, None)
+                log(f"  ! 분할 {n_fail}회 연속 실패 → 분할을 건너뛰고 통파일로 처리합니다: {name}: {str(e)[:160]}")
+                return None
             raise TransientError(f"분할 실패({name}): {e}") from e
         first_base = None
         for i, part in enumerate(parts, start=1):
@@ -1402,22 +1453,31 @@ def try_split_item(be, item: dict, cfg: dict, data: bytes) -> str | None:
                 pdata = part["path"].read_bytes()
                 month = be.month_folder(pstarted)
                 part_item = _ensure_part_audio(be, month, pname, pbase, pdata)
+                pname_eff, pbase_eff = part_item["name"], part_item["base"]
                 got = process_one(be, part_item, cfg, dry=False, force=False)
                 if got:
-                    _patch_split_record(be, month, pbase, {
+                    _patch_split_record(be, month, pbase_eff, {
                         "part": i, "parts": len(parts), "source_name": name,
                         "part_start": part["start"], "part_end": part["end"],
                         "mode": part.get("mode", ""),
                     })
                 if first_base is None:
-                    first_base = pbase
-                log(f"  · 조각 {i}/{len(parts)} 저장: {pstarted:%m-%d %H:%M:%S} · {pname}")
-            except TransientError:
+                    first_base = pbase_eff
+                log(f"  · 조각 {i}/{len(parts)} 저장: {pstarted:%m-%d %H:%M:%S} · {pname_eff}")
+            except (AuthError, TransientError):
                 raise
+            except AudioDecodeError:
+                raise                              # 깨진 조각 — 기존 실패 카운터로(3회→휴지통)
             except Exception as e:  # noqa: BLE001
+                n_fail = _SPLIT_FAILS.get(name, 0) + 1
+                _SPLIT_FAILS[name] = n_fail
+                if n_fail >= SPLIT_MAX_FAILS:
+                    _SPLIT_FAILS.pop(name, None)
+                    raise                          # → run_once 실패 카운터(기존 흐름)
                 raise TransientError(
                     f"조각 {i}/{len(parts)} 처리 실패({pname}): {type(e).__name__}: {str(e)[:200]}") from e
-        # 모든 조각이 저장된 뒤에만 원본을 _inbox 에서 치운다(_trash 로 이동 — 드라이브 휴지통 30일 복원)
+        _SPLIT_FAILS.pop(name, None)
+        # 모든 조각이 저장된 뒤에만 원본을 _inbox 에서 치운다(Hemory-개인녹음/_trash 폴더로 이동 — 되돌릴 수 있음)
         try:
             trash = be.folder(cfg.get("trash", "_trash"))
             if be.kind == "local":
@@ -1426,7 +1486,7 @@ def try_split_item(be, item: dict, cfg: dict, data: bytes) -> str | None:
                     shutil.move(str(srcp), str(Path(trash) / item["name"]))
             elif item.get("folder_id") != trash:
                 be.move(item, trash)
-            log(f"  · 분할 원본을 휴지통으로(복원 30일): {name}")
+            log(f"  · 분할 원본을 _trash 로 이동(복원 가능): {name}")
         except Exception as e:  # noqa: BLE001
             log(f"  · 분할 원본 정리 실패(무시): {e}")
         return first_base

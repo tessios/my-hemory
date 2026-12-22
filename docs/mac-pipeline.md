@@ -287,7 +287,7 @@ python3 pipeline/test_voice.py                  # 단위 테스트 37건
 2. `~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/hemory` — Shortcuts 앱 컨테이너의 `hemory` (단축어가 `Shortcuts/hemory` 에 저장한 경우)
 
 > 폴더가 없으면 **아무 일도 하지 않는다**(폴더를 자동으로 만들지 않음). `icloud.enabled`·`icloud.dirs` 로 바꾼다.
-> ⚠️ 2026-12-22 집 맥 실측: 맥 iCloud 계정은 `korea.sophia.kim@icloud.com`(Kim Seojin)이고 남은 저장 공간 ~10KB, `com~apple~CloudDocs` 에는 `Downloads` 뿐 — 사용자 아이폰의 iCloud(715MB 여유)와 **다른 계정**이라 아이폰의 `hemory` 폴더가 맥으로 내려오지 않는다. 같은 계정이거나(공유 폴더로 받는 등) 맥 iCloud Drive 에 `hemory` 가 실제로 보일 때만 켤 것.
+> ⚠️ 2026-12-22 집 맥 실측: 맥 iCloud 는 가족(다른) Apple ID 계정으로 로그인돼 있고 남은 저장 공간 ~10KB, `com~apple~CloudDocs` 에는 `Downloads` 뿐 — 사용자 아이폰의 iCloud(715MB 여유)와 **다른 계정**이라 아이폰의 `hemory` 폴더가 맥으로 내려오지 않는다. 이 상태에서는 `icloud.enabled=false` 로 두며(2026-12-22 맥 설정 반영), 같은 계정이거나 공유 폴더로 받아 맥 iCloud Drive 에 `hemory` 가 실제로 보이게 된 뒤에만 켤 것.
 
 ### 하는 일 (15초 틱마다)
 1. `.icloud` 플레이스홀더·미다운로드(dataless) 파일은 건드리지 않고 `brctl download <path>` 만 걸고 다음 틱에 처리(재요청 60초 간격).
@@ -325,7 +325,7 @@ python3 pipeline/test_voice.py                  # 단위 테스트 37건
   - 스트림 복사 우선: `ffmpeg -ss S -i IN -t D -vn -map 0:a:0 -c:a copy -avoid_negative_ts make_zero [-movflags +faststart] OUT`
   - 조각 존재·길이(오차 1.5초) 검증 실패 시에만 재인코딩: `-vn -map 0:a:0 -c:a aac -b:a 128k -movflags +faststart OUT.m4a`
   - 실패하면 원본 그대로 두고 `TransientError` → 다음 회차 재시도(실패 횟수로 휴지통에 보내지 않음). ffmpeg 가 없으면 분할을 건너뛰고 통파일로 처리.
-- **저장**: 조각은 원래 월 폴더(`YYYY-MM/`)에 오디오+JSON 으로 저장되고 JSON 의 `split` 에 `{part, parts, source_name, part_start, part_end, mode}` 가 남는다. 모든 조각이 저장된 뒤에만 원본을 `_trash` 로 옮긴다(드라이브 휴지통 30일 복원). 임시 분할 폴더(`/tmp/hemory-split-*`)는 즉시 삭제.
+- **저장**: 조각은 원래 월 폴더(`YYYY-MM/`)에 오디오+JSON 으로 저장되고 JSON 의 `split` 에 `{part, parts, source_name, part_start, part_end, mode}` 가 남는다. 모든 조각이 저장된 뒤에만 원본을 `Hemory-개인녹음/_trash` 폴더로 옮긴다(복원 가능, 삭제 아님). 임시 분할 폴더(`/tmp/hemory-split-*`)는 즉시 삭제.
 - **설정**: `"split": {"enabled": true, "part_sec": 1800, "threshold_sec": 1860, "min_tail_sec": 5, "ffmpeg": ""}`
 - **집 맥 설치 메모**: Homebrew·시스템 ffmpeg 가 없다 → `~/robotics-env/.../imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0` 을 `~/hemory-pipeline/bin/ffmpeg` 로 복사해 쓴다(자동 탐색 대상).
-- **테스트**: `python3 pipeline/test_icloud_split.py` 24건 + `python3 pipeline/test_voice.py` 41건 = 65건.
+- **테스트**: `python3 pipeline/test_icloud_split.py` 28건 + `python3 pipeline/test_voice.py` 41건 = 69건.

@@ -254,23 +254,32 @@ def pickup_once(be, cfg: dict, *, now: float | None = None, log=None,
             local_size = len(data)
 
             # 1) 이미 같은 이름·같은 내용의 파일이 _inbox·월 폴더에 있나(해시가 같을 때만 중복 인정)
+            #    이름 충돌로 해시 꼬리를 붙여 올린 이름(foo-<md5 6자>.m4a)도 함께 본다 —
+            #    삭제되지 못하고 다음 틱에 다시 들어왔을 때 같은 파일을 또 올리지 않게.
+            up_name = _upload_name(be, name, local_md5)
             dup = None
             try:
                 dup = be.find_identical(name, local_md5, local_size)
+                if not dup and up_name != name:
+                    dup = be.find_identical(up_name, local_md5, local_size)
             except Exception as e:  # noqa: BLE001
                 if log:
                     log(f"  ! iCloud 중복 확인 실패({name}): {e}")
             if dup:
+                ok, why = _verified(dup, local_size, local_md5)
+                if not ok:
+                    stats["failed"] += 1
+                    if log:
+                        log(f"  ! iCloud 중복 판정 검증 실패 — 원본 유지, 다음 틱 재시도: {name} ({why})")
+                    continue
                 stats["duplicate"] += 1
                 if log:
                     log(f"  · iCloud 수거: {name} — 동일 해시 파일이 이미 있어 건너뜀(id={dup.get('id')})")
-                ok, why = _verified(dup, local_size, local_md5)
             else:
                 # 2) Drive _inbox 로 업로드 → 이중 검증
                 mime = mimetypes.guess_type(name)[0] or "audio/mp4"
                 fid = None
                 try:
-                    up_name = _upload_name(be, name, local_md5)
                     fid = be.upload_to_inbox(up_name, data, mime)
                     fp = be.fingerprint(fid)
                     ok, why = _verified(fp, local_size, local_md5)

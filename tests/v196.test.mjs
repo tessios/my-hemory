@@ -63,4 +63,5 @@ test("문서 정합성 — README·mac-pipeline 안내에 v1.9.6 iCloud 우체�
   const doc = rd("docs/mac-pipeline.md");
   assert.match(doc, /hemory_icloud|iCloud Drive.*hemory|`hemory`/);
   assert.match(doc, /30분.*분할|1800초/);
+  assert.doesNotMatch(rd("docs/mac-pipeline.md"), /@icloud\.com/, "공개 문서에 iCloud 계정 이메일을 남기지 않는다");
 });

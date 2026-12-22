@@ -158,15 +158,18 @@ def _split_once(ffmpeg: str, src: Path, out_dir: Path, bounds, started: dt.datet
         base = part_base(started, a, i)
         out = out_dir / f"{base}{suffix}"
         dur = max(0.001, float(b) - float(a))
-        common = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                  "-ss", f"{a:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
-                  "-vn", "-map", "0:a:0"]
         if mode == "copy":
-            cmd = common + ["-c:a", "copy", "-avoid_negative_ts", "make_zero"]
-            if suffix in (".m4a", ".mp4", ".aac"):
+            # 스트림 복사: 오디오 패킷은 모두 키프레임이라 입력 시크(-ss 가 -i 앞)가 빠르고 정확하다
+            cmd = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                   "-ss", f"{a:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
+                   "-vn", "-map", "0:a:0", "-c:a", "copy", "-avoid_negative_ts", "make_zero"]
+            if suffix in (".m4a", ".mp4"):       # -movflags 는 MP4/M4A muxer 전용(raw .aac 등에는 붙이지 않음)
                 cmd += ["-movflags", "+faststart"]
         else:
-            cmd = common + ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]
+            # 재인코딩은 정확도를 위해 출력 시크(-i 뒤의 -ss) — VBR 등 입력 시크 오차를 피한다
+            cmd = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                   "-i", str(src), "-ss", f"{a:.3f}", "-t", f"{dur:.3f}",
+                   "-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]
         _run_ff(ffmpeg, cmd + [str(out)])
         if not out.exists() or out.stat().st_size <= 0:
             raise SplitError(f"조각 {i} 파일이 비었습니다")
