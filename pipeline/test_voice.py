@@ -514,8 +514,10 @@ class TestV198TranscriptionQuality(unittest.TestCase):
              "compression_ratio": 0.86, "temperature": 0.4},
             {"start": 15.86, "end": 17.86, "text": "오늘 영상은 여기까지입니다.", "avg_logprob": -0.909,
              "no_speech_prob": 0.775, "compression_ratio": 0.93, "temperature": 0.0},
-            {"start": 2.0, "end": 3.5, "text": "예...", "avg_logprob": -1.514, "no_speech_prob": 0.246,
-             "compression_ratio": 0.59, "temperature": 0.4},
+            {"start": 2.0, "end": 3.5, "text": "인이야", "avg_logprob": -1.377, "no_speech_prob": 0.085,
+             "compression_ratio": 0.5, "temperature": 0.4},
+            {"start": 3.5, "end": 4.0, "text": "이 영상은 KT가 제작한 영상입니다.", "avg_logprob": -1.794,
+             "no_speech_prob": 0.284, "compression_ratio": 0.92, "temperature": 0.4},
             {"start": 4.0, "end": 6.0, "text": "그래가지고", "avg_logprob": -0.963, "no_speech_prob": 0.335,
              "compression_ratio": 1.0, "temperature": 0.0},
             {"start": 6.0, "end": 9.0, "text": "구독과 좋아요 부탁드립니다", "avg_logprob": -0.3,
@@ -526,13 +528,14 @@ class TestV198TranscriptionQuality(unittest.TestCase):
              "compression_ratio": 0.1, "temperature": 0.0},
         ]
         texts = [s["text"] for s in hp._filter_whisper_segments(raw, {"asr": {}})]
-        self.assertIn("예...", texts)      # 짧은 실제 발화(낮은 신뢰지만 no_speech 낮음)는 살린다
+        self.assertIn("인이야", texts)      # 짧은 실제 발화(낮은 신뢰지만 no_speech 낮음)는 살린다
         self.assertIn("그래가지고", texts)
         self.assertIn("구독과 좋아요 부탁드립니다", texts)   # 신뢰 지표가 높으면 문구만으로 자르지 않는다
         self.assertIn("API 510, WPS, PQR, PWHT, UT, PAUT, RT, NDT 검토 결과", texts)   # 정상 영문 약어 보존
         self.assertNotIn("oraz póQue", texts)
         self.assertNotIn("아이씨", texts)
         self.assertNotIn("오늘 영상은 여기까지입니다.", texts)
+        self.assertNotIn("이 영상은 KT가 제작한 영상입니다.", texts)
         self.assertNotIn("!", texts)
 
     def test_filter_loops_symbols_scripts_and_repeats(self):

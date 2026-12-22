@@ -190,7 +190,7 @@ DEFAULTS = {
         "whisper_logprob_threshold": -1.0,   # whisper 내부 재시도 기준
         "compression_ratio_threshold": 2.4,  # whisper 내부 재시도 기준(반복 루프)
         "no_speech_threshold": 0.6,           # whisper 침묵 컷 기준
-        "min_avg_logprob": -2.0,              # 이보다 낮은 세그먼트는 버림(하드 하한)
+        "min_avg_logprob": -1.5,              # 이보다 낮은 세그먼트는 버림(하드 하한)
         "ambiguous_avg_logprob": -1.3,        # 이 하한~min 사이 + no_speech_prob 높으면 잡음으로 버림
         "ambiguous_no_speech": 0.3,
         "max_compression_ratio": 5.0,         # 이보다 반복이 심한 세그먼트는 버림
@@ -937,7 +937,8 @@ _FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00
 # 무음·잡음에서 Whisper 가 흔히 뱉는 한국어 환각 상투어. 신뢰 지표가 약할 때만 이 목록으로 거른다.
 _KO_HALLUCINATION_RE = re.compile(
     r"(시청해\s*주셔서\s*감사|구독과?\s*좋아요|좋아요와?\s*구독|알림\s*설정\s*(?:부탁|눌러)|"
-    r"다음\s*영상에서\s*만나|오늘\s*영상은\s*여기까지|유료\s*광고를?\s*포함하고\s*있|"
+    r"다음\s*영상에서\s*만나|오늘\s*영상은\s*여기까지|이\s*영상은\s*.{0,24}제작한\s*영상입니다|"
+    r"유료\s*광고를?\s*포함하고\s*있|"
     r"자막\s*(?:제공|제작|by|:)|(?:MBC|KBS|SBS)\s*뉴스\s*\S*\s*입니다|"
     r"채널에\s*오신\s*것을\s*환영|영상\s*편집\s*및\s*제작)")
 _REPEAT_STRIP_RE = re.compile(r"[\s.,!?…~'\"“”‘’()\[\]{}·\-]+")
@@ -1021,11 +1022,10 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
     문자권 조각(키릴 등)만 거른다.
     """
     a = cfg.get("asr") or {}
-    min_lp = _to_float(a.get("min_avg_logprob"), -2.0)
+    min_lp = _to_float(a.get("min_avg_logprob"), -1.5)
     amb_lp = _to_float(a.get("ambiguous_avg_logprob"), -1.3)
     amb_nsp = _to_float(a.get("ambiguous_no_speech"), 0.3)
     max_cr = _to_float(a.get("max_compression_ratio"), 5.0)
-    nsp_thr = _to_float(a.get("no_speech_threshold"), 0.6)
     ko = (language or "").startswith("ko")
     out = []
     prev_norm, repeat = None, 0
@@ -1046,8 +1046,6 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
         if alp < min_lp:
             continue
         if alp < amb_lp and nsp is not None and nsp >= amb_nsp:
-            continue
-        if nsp is not None and nsp > nsp_thr and alp < -1.0:
             continue
         st = float(s.get("start") or 0.0)
         en = float(s.get("end") if s.get("end") is not None else st)
