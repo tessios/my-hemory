@@ -143,7 +143,8 @@ test("③ 이미 살아 있는 컨텍스트(제스처로 시작)는 처음부터
 });
 
 test("④ app.js: 제스처·복귀에서 잠긴 오디오를 깨우고, 예약 바는 '확인 중'으로 표시한다", () => {
-  assert.match(appSrc, /document\.addEventListener\("pointerdown", wakeRecorderAudio/);
+  /* v1.9.9: pointerdown·touchstart(제스처 아님) → pointerup·touchend·click·keydown(한 탭 1회) */
+  assert.match(appSrc, /\["pointerup", "touchend", "click", "keydown"\]\.forEach\(\(ev\) =>\s*document\.addEventListener\(ev, wakeRecorderAudio/);
   assert.match(appSrc, /R\.tryResumeAudio\?\.\(\)/);
   const vis = appSrc.slice(appSrc.indexOf('document.addEventListener("visibilitychange"'));
   assert.match(vis.slice(0, 1600), /wakeRecorderAudio\(\)/);

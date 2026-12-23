@@ -24,11 +24,11 @@ const { faceChipStatus } = await import("../js/lifecycle.js");
 const { voiceStatusView, voiceNeedText, voiceProgressText, VOICE_STATUS_CRITERIA } = await import("../js/pure.js");
 
 test("버전 1.9.5 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.8");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.8/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.8"/);
-  assert.match(indexHtml, /app\.js\?v=1\.9\.8/);
-  assert.match(indexHtml, /app\.css\?v=1\.9\.8/);
+  assert.equal(ver.version, "1.9.9");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.9/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.9"/);
+  assert.match(indexHtml, /app\.js\?v=1\.9\.9/);
+  assert.match(indexHtml, /app\.css\?v=1\.9\.9/);
 });
 
 /* ── ① 1탭 통합 연결 ─────────────────────────────────────────── */

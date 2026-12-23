@@ -10,7 +10,7 @@
    (WebKit bug 215884 — "capture is not ongoing 이면 prompt 가 다시 뜬다")
    그래서 앱이 화면에 떠 있는 동안은 스트림을 닫지 않고 그대로 들고 있다가,
    녹음마다 **MediaRecorder 만 새로 만든다**. */
-import { micResumePlan, afterUnmuteWait, meterVerdict, TAP_DEAD_MS, TAP_CHECK_MS, TAP_RETRY_BASE_MS } from "./lifecycle.js";
+import { micResumePlan, afterUnmuteWait, meterVerdict, TAP_DEAD_MS, TAP_CHECK_MS, TAP_RETRY_BASE_MS, signalAlertDue, SIGNAL_SILENT_RMS } from "./lifecycle.js";
 
 const MIC_CONSTRAINTS = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
 
@@ -282,7 +282,10 @@ function attachMeter(track) {
 export function micMeterRead() {
   const t = micTrack();
   if (!mic.stream || !t) { detachMeter(); return { state: "none", rms: 0, peak: 0, floor: 0, ctx: "none" }; }
-  if (meter.track !== t || !meter.analyser) attachMeter(t);
+  /* v1.9.9: 공유 컨텍스트가 새로 만들어졌으면(rebuildAudioContext) 옛 컨텍스트의 분석기는 닫혀서
+     0 만 돌려준다 — 같은 트랙이어도 다시 붙인다. */
+  const ctxNow = audioContextIfAny();
+  if (meter.track !== t || !meter.analyser || meter.ctx !== ctxNow) attachMeter(t);
   const running = meter.ctx?.state === "running";
   let rms = null, peak = 0;
   if (running && meter.analyser) {
@@ -466,6 +469,7 @@ export class Recorder {
        백그라운드에서 타이머가 밀리면 '+200ms × 틱' 은 실제 시간과 어긋난다. */
     this._ctMovedAt = Date.now();   // currentTime 이 마지막으로 움직인 시각
     this._stallSince = 0;           // 굳기 시작한 시각 (0 = 정상)
+    this._stallReleased = false;    // v1.9.9: 굳음 해제 첫 틱 유예를 이미 적용했는가
     this._stallLabeled = false;     // '측정 멈춤' 문구를 올렸는가
     this._stallReportAt = 0;        // 앱에 복구를 마지막으로 요청한 시각
     this.onCtxStalled = null;       // ({ ms, state, clockFrozen }) => void — 컨텍스트만 다룬다
@@ -656,6 +660,7 @@ export class Recorder {
     this._tapZeroMs = 0;
     this._tapFails = 0;
     this._stallSince = 0;               // v1.9.4: 굳음 표시도 함께 지운다
+    this._stallReleased = false;
     this._stallLabeled = false;
     this._tapBackoff = TAP_RETRY_MS;
     this._tapRetryAt = 0;
@@ -722,7 +727,13 @@ export class Recorder {
     const c = stalled
       ? rebuildAudioContext()
       : unlockAudio({ force: this.ctx ? this.ctx.state !== "running" : false });
-    if (c && c !== this.ctx) { this.ctx = c; this._ownCtx = false; }
+    if (c && c !== this.ctx) {
+      this.ctx = c; this._ownCtx = false;
+      /* v1.9.9: 새 컨텍스트의 currentTime 은 0 부터 — 옛 시계 기준(굳음)을 그대로 두면 같은 탭의
+         다음 호출(repairAudio)이 아직 굳은 줄 알고 컨텍스트를 한 번 더 만든다. */
+      this._lastCt = -1; this._clockStallMs = 0; this._ctMovedAt = Date.now();
+      this._stallSince = 0; this._stallReleased = false;
+    }
     try { this.ctx?.resume?.().catch(() => {}); } catch {}
     this._kickCtx();
     this.ctxRunning = this.ctx?.state === "running";
@@ -1022,6 +1033,7 @@ export class Recorder {
          복구하지 못했다. 마이크는 건드리지 않는다 — '죽음(dead)' 으로 승격하면 워치독이
          제스처 없이 마이크를 다시 열어(v1.9.3 이 막은 것) 권한·녹음까지 위험해진다. */
       if (!this._stallSince) { this._stallSince = now; this._stallLabeled = false; }
+      this._stallReleased = false;
       if (this.tapState !== "checking") { this.tapState = "checking"; this._notify(); }
       const st = now - this._stallSince;
       if (st >= STALL_LABEL_MS && !this._stallLabeled) { this._stallLabeled = true; this._notify(); }
@@ -1033,13 +1045,19 @@ export class Recorder {
       return;
     }
     /* v1.9.4: 굳었다가 풀린 **첫 틱**은 렌더 퀀텀을 기다린다. 안 그러면 아직 0 인 버퍼를
-       '죽음' 으로 판정해 tapFails·백오프·마이크 재오픈까지 번진다(클로드 검토 12/01). */
+       '죽음' 으로 판정해 tapFails·백오프·마이크 재오픈까지 번진다(클로드 검토 12/01).
+       v1.9.9: 이 유예는 굳음에서 막 풀린 **첫 틱에만** 건다. 예전엔 이 블록이 매 틱 돌면서
+       _reviveCheckAt = now + 1200 과 _tapFails = 0 을 계속 되돌려, 풀린 뒤에도 분석값이 0 인
+       스트림은 tapState "checking" 에 영구 교착해 "dead"·onSignalDead 로 영영 넘어가지 못했다. */
     if (this._stallSince) {
-      this._tapZeroMs = 0;
-      this._tapFails = 0;
-      this._tapBackoff = TAP_RETRY_MS;
-      this._reviveCheckAt = now + TAP_CHECK_MS;
-      if (this.tapState !== "live") { this.tapState = "checking"; this._notify(); }
+      if (!this._stallReleased) {
+        this._stallReleased = true;
+        this._tapZeroMs = 0;
+        this._tapFails = 0;
+        this._tapBackoff = TAP_RETRY_MS;
+        this._reviveCheckAt = now + TAP_CHECK_MS;
+        if (this.tapState !== "live") { this.tapState = "checking"; this._notify(); }
+      }
       /* _stallSince 는 실제로 live 가 된 순간(_markTapLive)에만 지운다 — 재판정 1.2초 동안
          문구가 '측정 멈춤'과 '확인 중' 사이에서 깜박이지 않게. */
     }
@@ -1086,9 +1104,11 @@ export class Recorder {
 
     const rms = m.rms || 0;
     this.maxRms = Math.max(this.maxRms ?? 0, rms);
-    if (rms <= 0.0022) this.noSignalMs += 200;
+    /* v1.9.9: 판정 기준을 lifecycle.js 의 signalAlertDue 로 옮겼다 — 예전 0.0022(≈ -53 dBFS)/
+       3초 기준은 조용한 방의 바닥 잡음(예: 0.0017)을 '마이크 막힘'으로 오탐했다(IMG_7949). */
+    if (rms <= SIGNAL_SILENT_RMS) this.noSignalMs += 200;
     else this.noSignalMs = 0;
-    if (this.noSignalMs >= 3000 && !this._sigAlerted) {
+    if (signalAlertDue({ rms, noSignalMs: this.noSignalMs, maxRms: this.maxRms, alerted: this._sigAlerted })) {
       this._sigAlerted = true;
       // 마이크가 조용한 게 아니라 죽은 경우엔 VAD 게이트를 열어 두는 편이 낫다(원음 보존).
       try { this._setGate(true); } catch {}
@@ -1134,6 +1154,7 @@ export class Recorder {
     this._clockStallMs = 0;
     this._ctMovedAt = Date.now();     // v1.9.4: 시계 기준점·굳음 표시·커버리지를 새로 센다
     this._stallSince = 0;
+    this._stallReleased = false;
     this._stallLabeled = false;
     this._measuredMs = 0;
     this._lastLvlAt = 0;
@@ -1340,7 +1361,7 @@ export class Recorder {
     if (this._ownCtx) { try { this.ctx?.close(); } catch {} }
     this.tapState = "off"; this.signalDead = false; this._tapZeroMs = 0; this._tapFails = 0;
     this._tapBackoff = 0; this._reviveCheckAt = 0; this._lastCt = -1; this._clockStallMs = 0;
-    this._stallSince = 0; this._stallLabeled = false; this._measuredMs = 0; this._lastLvlAt = 0;
+    this._stallSince = 0; this._stallReleased = false; this._stallLabeled = false; this._measuredMs = 0; this._lastLvlAt = 0;
     this._measuredOnce = false;
     this.rec = null; this.stream = null; this.analyser = null; this.ctx = null; this.gate = null; this.dest = null; this.src = null; this._sink = null; this.recStream = null;
   }
@@ -1393,6 +1414,8 @@ export class Recorder {
       setTimeout(fin, 4000);      // 꼬리 청크가 늦게 오는 경우를 조금 더 기다린다(v1.7: 1.5s→4s)
     });
     try { prev.ondataavailable = null; } catch {}
+    /* v1.9.9: 기다리는 사이 stop() 이 끝났으면(회전 중 정지) 새 녹음기를 만들지 않는다. */
+    if (this.state !== "recording" || !this.recStream) return null;
     const type = this.mime || "audio/mp4";
     const blob = new Blob(prevChunks, { type });
 

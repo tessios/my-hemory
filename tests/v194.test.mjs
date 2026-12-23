@@ -29,12 +29,12 @@ const ver = JSON.parse(readFileSync(join(root, "version.json"), "utf8"));
 
 /* ── 버전 ─────────────────────────────────────────────────── */
 test("버전 1.9.5 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.8");
-  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.8/);
-  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.8"/);
+  assert.equal(ver.version, "1.9.9");
+  assert.match(readFileSync(join(root, "sw.js"), "utf8"), /hemory-v1\.9\.9/);
+  assert.match(readFileSync(join(root, "js", "config.js"), "utf8"), /version:\s*"1\.9\.9"/);
   const html = readFileSync(join(root, "index.html"), "utf8");
-  assert.match(html, /app\.js\?v=1\.9\.8/);
-  assert.match(html, /app\.css\?v=1\.9\.8/);
+  assert.match(html, /app\.js\?v=1\.9\.9/);
+  assert.match(html, /app\.css\?v=1\.9\.9/);
 });
 
 /* ── 가짜 브라우저 환경 (v193 과 같은 방식) ─────────────────── */
@@ -217,7 +217,7 @@ test("_levelTick — 컨텍스트가 굳어도 마이크 재오픈(dead/signalDe
 test("repairAudio — state=running 이어도 시계가 멈췄으면 성공으로 치지 않는다", () => {
   const body = appSrc.slice(appSrc.indexOf("function repairAudio("), appSrc.indexOf("async function resumeAfterBackground()"));
   assert.match(body, /const clockOk = R\.ctx === cur \? R\.ctxClockOk\?\.\(\) !== false : true;/);
-  assert.match(body, /if \(cur\?\.state === "running" && clockOk\)/, "시계까지 봐야 성공 분기");
+  assert.match(body, /if \(cur\?\.state === "running" && clockOk && !force\)/, "시계까지 봐야 성공 분기(v1.9.9: force 면 재생성으로)");
   assert.match(body, /const frozen = cur\?\.state === "running";/, "running 인데 멈춘 경우는 resume 으로 안 풀린다");
   assert.match(body, /_resumeTriedCtx !== cur/, "제스처 없이는 resume 을 먼저, 재생성은 다음 회차에");
   assert.match(body, /_rebuildPendingUntil/, "touchstart+pointerdown 중복 재생성 방지");

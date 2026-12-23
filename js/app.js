@@ -140,7 +140,7 @@ function delRecListener(fn) { recListeners.delete(fn); }
 
 /* ── 뒤집어서 자동 녹음(Face-Down) ─────────────────────
    감지·권한은 js/flip.js 의 FlipWatcher 가 맡고, 여기서는 녹음 시작/정지와 화면만 다룬다. */
-S.face = { active: false, startedAt: 0, timer: null, pending: false };
+S.face = { active: false, startedAt: 0, timer: null, pending: false, starting: false };
 
 const flip = new FlipWatcher({
   onStart: () => startFaceRecording(),
@@ -286,7 +286,10 @@ async function ensureMicStandby({ gesture = false, tryAnyway = false } = {}) {
       return true;
     }
     S.mic.warn = true;
-    S.mic.denied = r.reason === "denied";
+    /* v1.9.9: 센서 권한 창 뒤에는 iOS 사용자 활성화가 만료되어 getUserMedia 가 NotAllowedError 를
+       낼 수 있다 — 이걸 권한 차단으로 단정하면 armFlipPermission/armMicGesture 가 즉시 풀려
+       재대기 없이 '권한 차단됨'으로 굳는다. 실제 권한 상태가 denied 일 때만 차단으로 본다. */
+    S.mic.denied = r.reason === "denied" && (await micPermissionState()) === "denied";
     const guide = micGuide({ reason: r.reason || r.error, permission: "unknown", everAllowed: micEverAllowed() });
     if (S.mic.denied && guide && !S.mic.guideShown) { S.mic.guideShown = true; toast(guide, 4200); }
     renderFlipChip();
@@ -397,7 +400,7 @@ function repairAudio({ gesture = false, force = false } = {}) {
      (12/01 13:21 IMG_7477 — 탭해도 같은 분기로 빠져 살아나지 않았다).
      판단 불가(undefined)는 정상으로 본다 — 복귀 직후의 낡은 기록으로 갈아엎지 않게. */
   const clockOk = R.ctx === cur ? R.ctxClockOk?.() !== false : true;
-  if (cur?.state === "running" && clockOk) {
+  if (cur?.state === "running" && clockOk && !force) {
     _audioRepairFails = 0;
     if (R.ctx !== cur) R.retargetAudio?.();
     else if (R.tapState !== "live") R.rebuildTap?.();
@@ -649,7 +652,7 @@ function armMicGesture() {
     const r = await connectAllInGesture();
     busy = false;
     if (r.mic || micStatus().live || S.mic.denied) {
-      if (flip.granted || flip.perm === "denied" || !faceDownPref()) detach();
+      if (flip.granted || flip.perm === "denied" || flip.perm === "unsupported" || !faceDownPref()) detach();
     }
   };
   events.forEach((t) => document.addEventListener(t, once, true));
@@ -677,7 +680,7 @@ function armFlipPermission() {
     busy = true;
     const r = await connectAllInGesture({ announce: true });
     busy = false;
-    const motionDone = r.motion?.ok || flip.granted || flip.perm === "denied";
+    const motionDone = r.motion?.ok || flip.granted || flip.perm === "denied" || flip.perm === "unsupported";
     const micDone = r.mic || micStatus().live || S.mic.denied || micStatus().state === "denied";
     if (motionDone && micDone) detach();
   };
@@ -686,10 +689,11 @@ function armFlipPermission() {
 
 async function startFaceRecording() {
   if (S.mode !== "live") return false;
-  if (S.face.active) return false;
+  if (S.face.active || S.face.starting) return false;
   if (!recorderIdle()) return false;                 // 이미 다른 녹음이 진행 중
   // 녹음 시트가 열려 있어도(대기 상태면) 닫고 시작 — 엎는 순간이 우선이다
   if (S.sheet?._rec) { try { closeSheet(); } catch {} }
+  S.face.starting = true;            // v1.9.9: await 사이 같은 시작이 두 번 들어와도 하나만
   S.face.pending = false;
   S.resume.armed = false;            // 엎어서 시작하면 '이어서 녹음' 대기는 끝난다
   try {
@@ -698,6 +702,7 @@ async function startFaceRecording() {
     await S.recorder.start({ vad: localSettings().vad !== false, keepMic: true });
   } catch (e) {
     console.warn("face start", e);
+    S.face.starting = false;
     S.face.pending = true;
     S.mic.warn = true;
     S.mic.denied = e?.code === "denied";
@@ -707,6 +712,7 @@ async function startFaceRecording() {
     renderFlipChip();
     return false;
   }
+  S.face.starting = false;
   S.face.active = true;
   S.face.startedAt = Date.now();
   S.face.pending = false;
@@ -1034,6 +1040,9 @@ async function stopFaceRecording(save = true) {
   flip.markStopped();
   renderFlipChip();
   stopSegTimer();
+  /* v1.9.9: 30분 회전(rotate)이 진행 중이면 끝나기를 기다린 뒤 멈춘다 — 회전이 만든 새 녹음기가
+     고아로 남거나 멈춘 뒤 rotate 가 이어서 새 녹음기를 되살리는 경합을 막는다(종료 저장과 같은 순서). */
+  if (S.seg.rotating) { try { await S.seg.rotating; } catch {} }
   if (S.recorder.state === "idle") return;
   const segIndex = S.seg.index;
   const segStart = S.seg.startAt || S.face.startedAt;
@@ -1084,30 +1093,33 @@ function renderResBar() {
 }
 
 async function startResumedRecording({ type = "work" } = {}) {
-  if (S.mode !== "live" || S.res.on || !recorderIdle()) return false;
+  if (S.mode !== "live" || S.res.on || _resStarting || !recorderIdle()) return false;
+  _resStarting = true;               // v1.9.9: await 사이 같은 시작(pointerup→click)이 두 번 들어와도 하나만
   try {
-    vpShutdown();                       // 녹음 시작 전에 미리듣기 엔진·세션을 완전히 내린다(v1.9.2)
-    await S.recorder.start({ vad: localSettings().vad !== false, keepMic: true });
-  } catch (e) {
-    console.warn("resume start", e);
-    S.resume.armed = true;            // 탭 한 번으로 이어서 시작
-    armResumeGesture();
-    toast("이어서 녹음하려면 화면을 한 번 탭해 주세요", 3200);
-    return false;
-  }
-  S.resume.armed = false;
-  S.res.on = true;
-  S.res.type = TYPES[type] ? type : "work";
-  S.res.startedAt = Date.now();
-  noteRecordingStart(new Date(S.res.startedAt).toISOString());
-  beginLocalSession({ title: `이어서 녹음 ${fmtTime(new Date().toISOString())}`, type: S.res.type });
-  startSegTimer(S.res.type, S.res.startedAt);
-  haptic(12);
-  clearInterval(S.res.timer);
-  S.res.timer = setInterval(renderResBar, 1000);
-  renderResBar();
-  toast("이어서 녹음 중입니다", 2000);
-  return true;
+    try {
+      vpShutdown();                       // 녹음 시작 전에 미리듣기 엔진·세션을 완전히 내린다(v1.9.2)
+      await S.recorder.start({ vad: localSettings().vad !== false, keepMic: true });
+    } catch (e) {
+      console.warn("resume start", e);
+      S.resume.armed = true;            // 탭 한 번으로 이어서 시작
+      armResumeGesture();
+      toast("이어서 녹음하려면 화면을 한 번 탭해 주세요", 3200);
+      return false;
+    }
+    S.resume.armed = false;
+    S.res.on = true;
+    S.res.type = TYPES[type] ? type : "work";
+    S.res.startedAt = Date.now();
+    noteRecordingStart(new Date(S.res.startedAt).toISOString());
+    beginLocalSession({ title: `이어서 녹음 ${fmtTime(new Date().toISOString())}`, type: S.res.type });
+    startSegTimer(S.res.type, S.res.startedAt);
+    haptic(12);
+    clearInterval(S.res.timer);
+    S.res.timer = setInterval(renderResBar, 1000);
+    renderResBar();
+    toast("이어서 녹음 중입니다", 2000);
+    return true;
+  } finally { _resStarting = false; }
 }
 
 async function stopResumedRecording({ reason = "end" } = {}) {
@@ -1115,6 +1127,8 @@ async function stopResumedRecording({ reason = "end" } = {}) {
   clearInterval(S.res.timer);
   S.res.timer = null;
   stopSegTimer();
+  /* v1.9.9: 30분 회전이 진행 중이면 끝나기를 기다린 뒤 멈춘다(rotate 와 stop 의 경합). */
+  if (S.seg.rotating) { try { await S.seg.rotating; } catch {} }
   const segIndex = S.seg.index;
   const segStart = S.seg.startAt || S.res.startedAt;
   const out = await S.recorder.stop();
@@ -1141,18 +1155,24 @@ async function stopResumedRecording({ reason = "end" } = {}) {
 }
 
 /* 한 번 탭으로 이어서 녹음 — 마이크가 막혔을 때의 정상 경로다 */
+let _resStarting = false;
 function armResumeGesture() {
   if (S.resArm) return;
   S.resArm = true;
   const events = ["pointerup", "touchend", "click", "keydown"];
+  let busy = false;
   const detach = () => { S.resArm = false; events.forEach((t) => document.removeEventListener(t, once, true)); };
   const once = async () => {
+    if (busy) return;                 // v1.9.9: 한 번의 탭(pointerup→touchend→click)이 여러 번 시작하지 않게
     if (!S.resume.armed) return detach();
     if (S.mode !== "live") return detach();
-    const ok = await ensureMicStandby({ gesture: true });
-    if (!ok) return;
-    detach();
-    await startResumedRecording({ type: S.resume.type || "work" });
+    busy = true;
+    try {
+      const ok = await ensureMicStandby({ gesture: true });
+      if (!ok) return;
+      detach();
+      await startResumedRecording({ type: S.resume.type || "work" });
+    } finally { busy = false; }
   };
   events.forEach((t) => document.addEventListener(t, once, true));
 }
@@ -1511,9 +1531,19 @@ function bindGlobal() {
      v1.8.9: 예전에는 여기서 tryResumeAudio 만 불렀는데, 'running 인데 0' 상태에서는
      아무 것도 하지 않아 화면 문구 '화면을 탭하세요'가 거짓말이 됐다. 이제는 제스처에서
      탭을 바로 다시 붙이고(wakeFromGesture), 스트림까지 무음이면 마이크를 다시 연다. */
+  /* v1.9.9: 예전엔 pointerdown·touchstart 에 걸어 한 번의 탭이 두 번 돌았고(게다가 그 둘은
+     iOS 가 사용자 동작(제스처)으로 인정하지 않는 이벤트다 — 이 파일의 다른 헬퍼도
+     pointerup·touchend·click·keydown 만 쓴다), wakeFromGesture() 가 먼저 signalDead=false 를
+     써 버리면 바로 아래 `if (R.signalDead) recoverMicStream(...)` 이 영영 거짓이 됐다 —
+     '화면을 탭하면 재개' 안내로 탭해도 죽은 마이크를 다시 열지 않았다. */
+  let _wakeAt = 0;
   const wakeRecorderAudio = () => {
+    const now = Date.now();
+    if (now - _wakeAt < 350) return;      // 한 번의 탭(pointerup→touchend→click)은 한 번만
+    _wakeAt = now;
     const R = S.recorder;
     if (!R || (R.state !== "recording" && R.state !== "paused")) return;
+    const wasDead = !!R.signalDead;
     try {
       if (R.tapState !== "live") {
         repairAudio({ gesture: true });          // v1.9.3: 굳은 컨텍스트면 이 제스처에서 새로 만든다
@@ -1521,11 +1551,11 @@ function bindGlobal() {
         R.wakeFromGesture?.();
       } else R.tryResumeAudio?.();
     } catch {}
-    if (R.signalDead) recoverMicStream("gesture", { gesture: true }).catch(() => {});
+    if (wasDead || R.signalDead) recoverMicStream("gesture", { gesture: true }).catch(() => {});
     renderAutoBar();
   };
-  document.addEventListener("pointerdown", wakeRecorderAudio, { passive: true });
-  document.addEventListener("touchstart", wakeRecorderAudio, { passive: true });
+  ["pointerup", "touchend", "click", "keydown"].forEach((ev) =>
+    document.addEventListener(ev, wakeRecorderAudio, { passive: true }));
   /* v1.7: 대기 중 마이크 레벨은 이미 깨어 있는 AudioContext 가 있어야 잰다.
      첫 터치(제스처)에서 한 번 깨워 두면 이후 대기 중에도 레벨이 보인다. */
   const unlockOnce = () => {
@@ -4815,8 +4845,14 @@ async function recoverMicStream(reason = "", { gesture = false } = {}) {
       return true;
     }
     /* ③ 같은 스트림이 살아 있는데도 0 이면, 마이크를 다시 열기 전에 컨텍스트를 새로 만든다
-       (running 이지만 당기지 않는 그래프·샘플레이트 불일치). */
-    if (lease && repairAudio({ gesture, force: true })) {
+       (running 이지만 당기지 않는 그래프·샘플레이트 불일치).
+       v1.9.9: 다만 컨텍스트 시계가 살아 있으면(state running + currentTime 진행 = ctxClockOk true)
+       컨텍스트 문제가 아니라 스트림이 무음인 것 — 그때 repairAudio 는 첫 분기에서 rebuildTap 만
+       하고 true 를 돌려줘, '녹음 측정을 다시 연결했습니다' 토스트만 반복하고 reopenMic() 로
+       승격하지 못했다(트랙 live·ctx 건강·분석값 정확히 0 인 '살아 있는데 무음인 트랙'에서 영구
+       루프). 컨텍스트가 건강하면 ③ 을 건너뛰고 ④ 마이크를 새로 연다. */
+    const ctxHealthy = R.ctx?.state === "running" && R.ctxClockOk?.() === true;
+    if (lease && !ctxHealthy && repairAudio({ gesture, force: true })) {
       R.verifyTap?.();
       _micRecoverGap = 2 * 60 * 1000;
       micLog(`오디오 컨텍스트 재생성 · ${reason}`);
@@ -4922,15 +4958,16 @@ function schedTick() {
 function armGestureRetry() {
   if (S.auto.gestureBound) return;
   S.auto.gestureBound = true;
+  /* v1.9.9: pointerdown 은 iOS 가 사용자 동작(제스처)으로 인정하지 않는다 — 미디어 요청이
+     묶여 예약 시작이 막혔을 때 이 탭으로 다시 열도록 pointerup·touchend·click·keydown 을 기다린다. */
+  const events = ["pointerup", "touchend", "click", "keydown"];
   const retry = () => {
-    document.removeEventListener("pointerdown", retry, true);
-    document.removeEventListener("keydown", retry, true);
+    events.forEach((t) => document.removeEventListener(t, retry, true));
     S.auto.gestureBound = false;
     S.auto.failAt = 0;
     schedTick();
   };
-  document.addEventListener("pointerdown", retry, true);
-  document.addEventListener("keydown", retry, true);
+  events.forEach((t) => document.addEventListener(t, retry, true));
 }
 
 /* 화면이 가려지기 직전까지 모인 오디오를 잃지 않게 저장한다 */

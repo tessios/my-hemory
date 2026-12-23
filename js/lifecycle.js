@@ -155,6 +155,31 @@ export function speechLabel({ ready = false, tapState = "live", signalDead = fal
   return (speechFromSec || 0) > 0 ? `${body} (측정 ${clock(speechFromSec)}부터)` : body;
 }
 
+/* ── v1.9.9: 녹음 중 '마이크 소리가 들어오지 않습니다' 경고 조건 ─────────────
+   2026-12-23 실기(IMG_7949): 예약 녹음 00:08, '말한 구간 0:02', 파형 막대가 그려지고
+   마이크도 연결됨으로 뜬 같은 화면에 '마이크 소리가 들어오지 않습니다 · 마이크 구멍이
+   막혔는지 확인하세요' 토스트가 떴다. 토스트는 record.js `_levelTick` 의
+   `rms <= 0.0022(≈ -53 dBFS) 가 3000ms` 기준으로 나온 것인데, 화면 막대 높이를 역산하면
+   그 순간 rms ≈ 0.0017(≈ -55 dBFS) — 조용한 방의 바닥 잡음이다. 파형은 -60dB 바닥 매핑
+   (−60→0, −15dB→1) 때문에 rms 가 1e-3 만 넘어도 2~7px 막대가 그려지고, 그 코드의 대기
+   미터(meterVerdict)는 rms ≤ 0.004 를 '조용함(정상)'으로 본다 — 같은 앱 안에서 서로 모순.
+   그래서 경고는 ① 사실상 디지털 무음(≤ -66 dBFS)이 8초 이어지고 ② 이번 구간에서 말소리
+   수준(0.006, _vadTick 문턱과 같은 값) 신호를 한 번도 못 본 경우에만 올린다.
+   마이크 구멍이 막힌 것과 방이 조용한 것은 레벨만으로 구분할 수 없으므로, 확실할 때만
+   알리고 이 밖의 무음은 구간 저장 때의 '무음' 판정(silentVerdict)이 맡는다. */
+export const SIGNAL_SILENT_RMS = 0.0005;   // 이 이하의 float RMS 를 '무입력'으로 센다(≈ -66 dBFS)
+export const SIGNAL_ALERT_MS = 8000;      // 이만큼 이어졌을 때만 경고
+export const SIGNAL_SPEECH_RMS = 0.006;   // _vadTick 의 말소리 문턱
+
+export function signalAlertDue({ rms = 0, noSignalMs = 0, maxRms = 0, alerted = false } = {}) {
+  if (alerted) return false;
+  if (Number(rms) > SIGNAL_SILENT_RMS) return false;
+  if ((Number(noSignalMs) || 0) < SIGNAL_ALERT_MS) return false;
+  /* 이번 구간에서 말소리 수준을 한 번이라도 봤으면 마이크는 살아 있다 — 조용 구간일 뿐이다 */
+  if ((Number(maxRms) || 0) >= SIGNAL_SPEECH_RMS) return false;
+  return true;
+}
+
 /* ── v1.7: 업로드 재전송 큐 ───────────────────────────────────────────
    오프라인·토큰 만료로 드라이브 업로드가 실패한 녹음은 IndexedDB 에 남는다.
    그 큐를 언제 다시 보낼지: 온라인·화면이 보일 때, 실패할수록 간격을 늘린다(최대 10분). */
