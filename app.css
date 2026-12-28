@@ -169,6 +169,8 @@ input,textarea{font:inherit;color:inherit}
 }
 .blk:active{transform:scale(.997)}
 .blk-range{display:block;font-size:11px;color:var(--acc-2);letter-spacing:.01em;font-variant-numeric:tabular-nums}
+.blk-loc{display:inline-block;margin-top:2px;font-size:10.5px;color:var(--acc);opacity:.85;max-width:70%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.blk[data-short="1"] .blk-loc{display:none}
 .blk-wm{
   position:absolute;right:10px;top:6px;font-size:27px;font-weight:800;letter-spacing:.01em;
   color:rgba(201,239,92,.13);pointer-events:none;user-select:none;line-height:1;
@@ -257,6 +259,7 @@ body.autobar-on .screen{padding-bottom:calc(166px + var(--sb))}
 .empty p{margin:0;font-size:13px;line-height:1.6}
 .tag{font-size:10px;letter-spacing:.06em;font-weight:600;padding:3px 7px;border-radius:6px;background:var(--surface-2);color:var(--ink-2);border:1px solid var(--line)}
 .tag.meeting{background:rgba(201,239,92,.16);color:var(--acc);border-color:rgba(201,239,92,.28)}
+.tag.family{background:rgba(255,183,197,.14);color:#ffc2cf;border-color:rgba(255,183,197,.3)}
 .tag.pending{background:transparent;border:1px dashed var(--line-2);color:var(--muted)}
 .tag.seg{background:transparent;color:var(--muted);font-variant-numeric:tabular-nums}
 
@@ -406,6 +409,10 @@ body.sheet-open .auto-bar,body.sheet-open .conn-bar,body.sheet-open .del-bar,bod
 .detail-sec{padding:18px 20px;border-bottom:1px solid var(--line)}
 .detail-sec:last-child{border-bottom:0}
 .detail-sec h3{font-size:10.5px;letter-spacing:.1em;color:var(--muted);font-weight:600;margin:0 0 10px}
+/* v2.0.0 — 위치 배지 · 유형 칩 */
+.loc-badge{font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;background:rgba(201,239,92,.12);border:1px solid rgba(201,239,92,.28);color:var(--acc);text-decoration:none;white-space:nowrap;max-width:46vw;overflow:hidden;text-overflow:ellipsis}
+.loc-link{display:inline-block;font-size:14px;font-weight:600;color:var(--acc);text-decoration:none}
+.type-picks .chip{font-size:12.5px;padding:7px 11px}
 .oneline{font-size:16px;line-height:1.55;letter-spacing:-.02em;margin:0;font-weight:500;color:var(--ink)}
 .bullets{margin:0;padding:0;list-style:none}
 .bullets li{position:relative;padding-left:13px;font-size:14px;line-height:1.6;margin-bottom:7px;color:var(--ink-2)}

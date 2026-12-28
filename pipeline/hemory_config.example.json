@@ -75,7 +75,26 @@
     "min_tail_sec": 5,
     "ffmpeg": ""
   },
-  "_comment_icloud": "iCloud Drive 의 hemory 폴더(아이폰 단축어)를 Drive _inbox 로 올리고 id·크기·md5 검증 뒤에만 iCloud 임시본을 지운다. 폴더가 없으면 아무 일도 하지 않는다.",
+  "type_rules": {
+    "family_speakers": [],
+    "work_speakers": [],
+    "family_share_min": 0.35,
+    "min_score": 1.5,
+    "default_fallback": "daily"
+  },
+  "location": {
+    "enabled": true,
+    "reverse_geocode": true,
+    "geocode_cache": true,
+    "nominatim_url": "https://nominatim.openstreetmap.org/reverse",
+    "user_agent": "Hemory-Personal/2.0 (personal voice memo pipeline; https://github.com/tessios/my-hemory)",
+    "timeout_sec": 8,
+    "min_gap_sec": 1.1,
+    "cache_path": ""
+  },
+  "_comment_type_rules": "v2.0.0 유형 자동 분류 — family_speakers/work_speakers 에는 가족·직장 화자 이름을 로컬 config 에만 적습니다(공개 저장소엔 빈 목록). 규칙 점수가 모자라면 work 가 아니라 daily(또는 etc)로 둡니다. type_locked=true 로 사용자가 고정한 녹음은 건드리지 않습니다.",
+  "_comment_location": "v2.0.0 녹음 위치 — 좌표가 있으면 OpenStreetMap Nominatim 으로 place_name 을 채웁니다(실패해도 좌표만 저장). geocode_cache_path 를 비우면 ~/.config/hemory/geocode_cache.json.",
+  "_comment_icloud": "iCloud Drive 의 hemory 폴더(아이폰 단축어)를 Drive _inbox 로 올리고 id·크기·md5 검증 뒤에만 iCloud 임시본을 지운다. 폴더가 없으면 아무 일도 하지 않는다. 짝이 되는 위치 sidecar(<녹음이름>.loc.json · .loc.txt · .txt)가 있으면 함께 올린다.",
   "_comment_split": "31분(1860초) 초과 녹음은 ffmpeg 로 30분(1800초) 조각(YYYYMMDD-HHMMSS_memo_partN)으로 나눈다. ffmpeg 경로는 비우면 자동 탐색.",
   "_comment_summary": "무료 티어는 모델당 하루 20회다 — fallback_models 를 서로 다른 모델로 두고, 호출마다 시작 모델을 돌려 쓴다.",
   "_comment_diarization": "화자 추정은 호출을 한 번 더 쓴다(무료 티어에서 요약과 쿼터를 나눠 씀). 필요할 때만 gemini 로."

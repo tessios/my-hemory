@@ -91,7 +91,7 @@ export async function transcribe(blob, { hint = "" } = {}) {
 형식:
 {
   "title": "내용을 12자 내외로 요약한 제목",
-  "type": "meeting|work|meal|daily|study|etc",
+  "type": "meeting|work|family|meal|daily|study|etc",
   "one_line": "한 문장 요약",
   "bullets": ["핵심 3~5개"],
   "agenda": ["회의일 때 안건"],
@@ -106,6 +106,7 @@ export async function transcribe(blob, { hint = "" } = {}) {
 - 실제로 들린 말만. 추측 금지. 시간은 초 단위 숫자.
 - 문장은 호흡 단위로 3~12초 안팎. 말이 없는 구간은 넣지 않는다.
 - 두 사람 이상이면 목소리로 구분해 화자 1/화자 2로 표시. 확실치 않으면 "화자".
+- "type": 여러 사람이 안건을 논의하면 meeting, 품질·검사·용접·도면·현장 등 업무면 work, 가족·집·아이·학원·학교·여행이면 family, 식사·카페·맛집이면 meal, 강의·공부·자격증이면 study, 그 외 개인 일정·잡담은 daily, 내용이 거의 없으면 etc. 확실하지 않다고 work 를 기본값으로 쓰지 말고 daily 또는 etc 로 정하라.
 - 회의가 아니면 agenda/decisions/actions는 빈 배열.`;
 
   const text = await generate({

@@ -334,3 +334,24 @@ python3 pipeline/test_voice.py                  # 단위 테스트 37건
 - **설정**: `"split": {"enabled": true, "part_sec": 1800, "threshold_sec": 1860, "min_tail_sec": 5, "ffmpeg": ""}`
 - **집 맥 설치 메모**: Homebrew·시스템 ffmpeg 가 없다 → `~/robotics-env/.../imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0` 을 `~/hemory-pipeline/bin/ffmpeg` 로 복사해 쓴다(자동 탐색 대상).
 - **테스트**: `python3 pipeline/test_icloud_split.py` 28건 + `python3 pipeline/test_voice.py` 41건 = 69건.
+
+## 12. 녹음 위치(location) · 화자/주제별 유형 자동 분류 — v2.0.0 (2026-12-28)
+
+### 녹음 위치
+- 앱은 녹음 시작(및 30분 회전) 순간 `navigator.geolocation.getCurrentPosition`(설정 탭 **녹음 위치** 토글, 기본 ON·실패/거부는 조용히 스킵)으로 위치를 한 번 잡아, 드라이브 `_inbox` 의 오디오 옆 `<base>.loc.json` sidecar 로 올린다(오프라인이면 IndexedDB 대기열 항목의 `loc` 에 남아 재전송 때 함께 올라간다).
+- 파이프라인은 새 오디오마다 ① `<base>.loc.json` → ② 같은 폴더의 대기 JSON(`<base>.json`)의 `location` → ③ 파일 이름 좌표(`@37.4118,126.6115`·`_loc-…`) 순서로 위치를 읽고, 좌표가 있으면 OpenStreetMap **Nominatim** (`location.nominatim_url`, `User-Agent` 명시, 요청 간 `min_gap_sec` 1.1초, 좌표 4자리 라운드 캐시 `~/.config/hemory/geocode_cache.json`)으로 `place_name`(동 이름 우선 예: `송도동`, 없으면 `인천 연수구`)을 채운다. 실패·오프라인이어도 좌표만 저장한다.
+- 기록 JSON 에 `location: {lat, lng, accuracy_m, place_name, source, captured_at}` 을 남기고(위치가 없으면 `location: null`), sidecar 도 오디오와 함께 월 폴더로 옮긴다.
+- iCloud 우체통(아이폰 음성 메모)은 오디오와 같은 이름의 `.loc.json`/`.loc.txt`/`.txt`(예: `37.4118, 126.6115` 또는 `📍 송도동`)가 있으면 오디오 검증 뒤 함께 올리고 검증 후 iCloud 쪽 sidecar 만 지운다. 없으면 아무 일도 하지 않는다.
+- 설정: `"location": {"enabled": true, "reverse_geocode": true, "geocode_cache": true, "timeout_sec": 8, "min_gap_sec": 1.1, "cache_path": ""}`.
+
+### 화자·주제별 메인 유형(type) 자동 분류
+- `TYPES = (meeting, work, family, meal, daily, study, etc)` — `family` 추가.
+- `classify_type(segs, summary, speaker_names, auto_names, rules, llm_type)` 규칙: 키워드 히트 + 화자 비중(가족 화자 35% 이상 → family 우선, 직장 화자는 work 가중) + 다수 화자·회의 키워드(meeting) + LLM 제안은 근거가 있을 때만 가중. **근거가 약하면 work 대신 daily(텍스트 없으면 etc)** 이며 파일 이름의 유형 토큰은 강제하지 않는다.
+- 가족·직장 화자 명단은 로컬 `~/.config/hemory/config.json` 의 `type_rules.family_speakers` / `work_speakers` 로만 준다(공개 저장소 예제는 빈 목록).
+- 화자 이름이 새로 확정되면(목소리 색인 학습 `learn_from_assignments`, 앱의 이름 저장) 유형을 다시 평가한다. 사용자가 직접 고른 `type_locked: true` 녹음은 건드리지 않는다.
+- 기존 녹음 재분류 드라이런:
+  ```
+  cd ~/hemory-pipeline
+  .venv/bin/python reclassify_dry_run.py --config ~/.config/hemory/config.json          # 읽기 전용(수정 없음)
+  .venv/bin/python reclassify_dry_run.py --config ~/.config/hemory/config.json --apply  # 반영(type_locked 보호)
+  ```

@@ -24,11 +24,11 @@ const settingsSrc = appSrc.slice(settingsStart, settingsEnd);
 
 test("버전 1.9.7 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
   const ver = JSON.parse(rd("version.json"));
-  assert.equal(ver.version, "1.9.9");
-  assert.match(rd("sw.js"), /hemory-v1\.9\.9/);
-  assert.match(rd("js/config.js"), /version:\s*"1\.9\.9"/);
-  assert.match(indexSrc, /app\.js\?v=1\.9\.9/);
-  assert.match(indexSrc, /app\.css\?v=1\.9\.9/);
+  assert.equal(ver.version, "2.0.0");
+  assert.match(rd("sw.js"), /hemory-v2\.0\.0/);
+  assert.match(rd("js/config.js"), /version:\s*"2\.0\.0"/);
+  assert.match(indexSrc, /app\.js\?v=2\.0\.0/);
+  assert.match(indexSrc, /app\.css\?v=2\.0\.0/);
 });
 
 test("renderSettings — id=\"s-flip-perm\" 은 <button> 에 고유하게 하나만, 상태 표시는 s-flip-perm-state", () => {

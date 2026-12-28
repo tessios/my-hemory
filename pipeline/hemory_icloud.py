@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 import os
 import stat as statmod
@@ -35,6 +36,10 @@ STABLE_SEC = 15.0
 MIN_AGE_SEC = 15.0
 DOWNLOAD_RETRY_SEC = 60.0
 SF_DATALESS = 0x40000000     # macOS st_flags — iCloud 에서 아직 내려오지 않은 파일
+# v2.0.0 — 녹음 위치 sidecar(`<녹음이름>.loc.json` / `.loc.txt` / `.txt`). 오디오 짝이 있을 때만 올린다.
+SIDECAR_SUFFIXES = (".loc.json", ".loc.txt")
+SIDECAR_MAX_BYTES = 16384
+SIDECAR_MIN_AGE_SEC = 2.0
 
 _SEEN: dict[str, dict] = {}      # path → {size, mtime_ns, first}  (틱 사이의 안정성 관찰)
 _DL_TRY: dict[str, float] = {}   # path → 마지막 brctl download 호출 시각
@@ -230,7 +235,8 @@ def pickup_once(be, cfg: dict, *, now: float | None = None, log=None,
     """
     ic = (cfg or {}).get("icloud") or {}
     stats = {"dirs": [str(d) for d in existing_dirs(cfg)], "uploaded": 0, "duplicate": 0,
-             "deleted": 0, "failed": 0, "waiting": 0}
+             "deleted": 0, "failed": 0, "waiting": 0,
+             "sidecar": 0, "sidecar_deleted": 0, "sidecar_failed": 0}
     if not ic.get("enabled", True):
         return stats
     if not stats["dirs"]:
@@ -300,6 +306,13 @@ def pickup_once(be, cfg: dict, *, now: float | None = None, log=None,
                 if log:
                     log(f"  · iCloud 수거 업로드 완료: {name} ({local_size/1e6:.1f}MB, {why})")
 
+            # 2.5) v2.0.0 — 짝이 되는 위치 sidecar(.loc.json/.loc.txt)가 있으면 함께 올린다(검증 후 삭제)
+            try:
+                _pickup_sidecar(be, cfg, Path(name).stem, up_name, stats, log=log, now=now_ts)
+            except Exception as e:  # noqa: BLE001
+                if log:
+                    log(f"  ! iCloud 위치 sidecar 처리 오류({name}): {type(e).__name__}: {str(e)[:120]}")
+
             # 3) 검증 통과 — 검증한 바로 그 파일이 그대로일 때만 지운다
             if not delete_ok:
                 continue
@@ -344,3 +357,107 @@ def _inside_dirs(p: Path, cfg: dict) -> bool:
     except Exception:
         return False
     return False
+
+
+# ── v2.0.0 위치 sidecar 수거 도우미 ──────────────────────────────────
+def sidecar_base(name: str) -> str | None:
+    """sidecar 이름이면 짝이 되는 오디오 base 를 돌려준다.
+    예: `20261222-1130_work_abc.loc.json` · `…loc.txt` · `….txt` → `20261222-1130_work_abc`."""
+    low = str(name or "").lower()
+    for suf in SIDECAR_SUFFIXES:
+        if low.endswith(suf):
+            return name[:-len(suf)]
+    if low.endswith(".txt"):
+        return name[:-4]
+    return None
+
+
+def find_sidecar(cfg: dict | None, base: str) -> Path | None:
+    """iCloud 우체통 폴더 바로 아래에서 `base` 와 짝이 되는 위치 sidecar 하나를 찾는다."""
+    if not base:
+        return None
+    for d in existing_dirs(cfg):
+        for suf in SIDECAR_SUFFIXES + (".txt",):
+            p = d / f"{base}{suf}"
+            try:
+                if p.is_file() and not p.is_symlink():
+                    return p
+            except Exception:
+                continue
+    return None
+
+
+def _pickup_sidecar(be, cfg: dict, base: str, audio_up_name: str, stats: dict, *, log=None,
+                    now: float | None = None) -> None:
+    """오디오 옆에 동반된 위치 sidecar 를 Drive `_inbox` 로 올리고, 검증을 통과한 그 파일만 지운다.
+    sidecar 가 없으면 아무 일도 하지 않는다(location: null 로 안전 통과)."""
+    p = find_sidecar(cfg, base)
+    if p is None:
+        return
+    now_ts = time.time() if now is None else float(now)
+    try:
+        st = p.stat()
+        if is_dataless(st) or (now_ts - st.st_mtime) < SIDECAR_MIN_AGE_SEC:
+            return
+        data = p.read_bytes()
+    except Exception:
+        return
+    if not data or len(data) > SIDECAR_MAX_BYTES:
+        return
+    try:
+        from hemory_pipeline import parse_location_payload
+        loc = parse_location_payload(data)
+    except Exception:
+        loc = None
+    if not loc:
+        if log:
+            log(f"  · iCloud 위치 sidecar 해석 불가 — 건너뜁니다: {p.name}")
+        return
+    if loc.get("source") == "text":
+        loc["source"] = "icloud-text"
+    elif loc.get("source") in (None, "", "sidecar"):
+        loc["source"] = "icloud"
+    payload = json.dumps(loc, ensure_ascii=False).encode("utf-8")
+    sc_name = f"{os.path.splitext(audio_up_name)[0]}.loc.json"
+    size = len(payload)
+    md5 = md5_bytes(payload)
+    dup = None
+    try:
+        dup = be.find_identical(sc_name, md5, size)
+    except Exception:
+        dup = None
+    if dup is None:
+        fid = None
+        try:
+            fid = be.upload_to_inbox(sc_name, payload, "application/json")
+            fp = be.fingerprint(fid)
+            ok, why = _verified(fp, size, md5)
+        except Exception as e:  # noqa: BLE001
+            ok, why = False, f"{type(e).__name__}: {str(e)[:120]}"
+        if not ok:
+            if fid:
+                try:
+                    be.discard_uploaded(fid)
+                except Exception:
+                    pass
+            stats["sidecar_failed"] = stats.get("sidecar_failed", 0) + 1
+            if log:
+                log(f"  ! iCloud 위치 sidecar 검증 실패 — 원본 유지, 다음 틱 재시도: {p.name} ({why})")
+            return
+        stats["sidecar"] = stats.get("sidecar", 0) + 1
+        if log:
+            log(f"  · iCloud 위치 sidecar 업로드 완료: {sc_name} ({size}B, {why})")
+    # 검증(또는 동일본 확인)을 통과한 바로 그 파일이 그대로일 때만 지운다
+    try:
+        st2 = p.stat()
+        if st2.st_size != st.st_size or st2.st_mtime_ns != st.st_mtime_ns or not _inside_dirs(p, cfg):
+            return
+        os.unlink(p)
+        stats["sidecar_deleted"] = stats.get("sidecar_deleted", 0) + 1
+        if log:
+            log(f"  · iCloud 위치 sidecar 임시본 삭제 완료: {p.name}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log(f"  ! iCloud 위치 sidecar 삭제 실패(다음 틱 재시도): {p.name}: {e}")

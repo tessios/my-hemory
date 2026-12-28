@@ -38,11 +38,11 @@ const {
 
 /* ── 버전 ─────────────────────────────────────────────────── */
 test("버전 1.9.9 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "1.9.9");
-  assert.match(rd("sw.js"), /hemory-v1\.9\.9/);
-  assert.match(rd("js/config.js"), /version:\s*"1\.9\.9"/);
-  assert.match(rd("index.html"), /app\.js\?v=1\.9\.9/);
-  assert.match(rd("index.html"), /app\.css\?v=1\.9\.9/);
+  assert.equal(ver.version, "2.0.0");
+  assert.match(rd("sw.js"), /hemory-v2\.0\.0/);
+  assert.match(rd("js/config.js"), /version:\s*"2\.0\.0"/);
+  assert.match(rd("index.html"), /app\.js\?v=2\.0\.0/);
+  assert.match(rd("index.html"), /app\.css\?v=2\.0\.0/);
 });
 
 /* ── ① 오탐 토스트 조건 ─────────────────────────────────────── */

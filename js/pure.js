@@ -229,7 +229,7 @@ export function dateKeyOf(d = new Date()) {
 
 /* 카테고리 워터마크 — 화면에 크게 깔리는 영문 표기 */
 export const CATEGORY_WORD = {
-  meeting: "MEETING", work: "WORK", meal: "MEAL", daily: "DAILY", study: "STUDY", etc: "ETC",
+  meeting: "MEETING", work: "WORK", family: "FAMILY", meal: "MEAL", daily: "DAILY", study: "STUDY", etc: "ETC",
 };
 
 /* 카드에 붙일 구간 표시 — segment 메타가 있으면 그 라벨, 없으면 빈 문자열 */
@@ -415,7 +415,7 @@ export function fileStamp(d = new Date()) {
 
 /* 녹음 파일의 기본 이름(확장자 제외) — 스탬프는 '녹음 시작 시각'이다.
    같은 세션(tag)은 언제 저장해도 같은 이름이 되어 중복 사본을 막는다. */
-export function recordingBase({ startedAt = null, type = "work", tag = "" } = {}) {
+export function recordingBase({ startedAt = null, type = "daily", tag = "" } = {}) {
   const ms = startedAt ? Date.parse(startedAt) : NaN;
   const d = Number.isFinite(ms) && ms > 0 ? new Date(ms) : new Date();
   return `${fileStamp(d)}_${type}_${tag || ""}`;
@@ -824,4 +824,233 @@ export function nextAutoAction({
   if (busy) return null;
   if (now - (failAt || 0) <= (retryMs || 0)) return null;
   return "start";
+}
+
+/* ──────────────────────────── v2.0.0 유형 자동 분류(화자·주제) ────────────────────────────
+   맥 파이프라인 hemory_pipeline.classify_type 과 같은 규칙·어휘를 쓴다.
+   가족·직장 화자 명단은 공개 기본값이 비어 있고, 기기 설정(localSettings().typeRules)으로만 준다. */
+export const TYPE_KEYWORDS = {
+  family: [
+    "가족", "우리집", "우리 집", "집에서", "집으로", "학원", "학교", "아이", "아들", "딸",
+    "엄마", "아빠", "할머니", "할아버지", "숙제", "준비물", "생일", "여행", "방학",
+    "등원", "하원", "학부모", "나들이", "캠핑", "놀이공원", "동생", "언니", "오빠", "누나",
+    "삼촌", "이모", "가족끼리", "주말에 다 같이",
+  ],
+  meeting: [
+    "회의", "미팅", "안건", "아젠다", "결재", "검토", "일정", "보고", "결정", "공유",
+    "담당", "기한", "마감", "조율", "협의", "진행상황", "킥오프", "회의록", "논의",
+    "참석", "주간회의", "검토회의", "정리해서 공유", "확정",
+  ],
+  work: [
+    "품질", "검사", "용접", "도면", "현장", "wps", "pqr", "pwht", "paut", "ndt",
+    "api 510", "api 570", "api510", "api570", "asme", "비파괴", "절차서", "시공", "설계",
+    "플랜트", "배관", "용기", "열처리", "구조물", "공정", "시험", "교정", "검측", "ncr",
+    "시정조치", "검사성적서", "재질", "압력", "수압", "기밀", "누설", "보온", "도장",
+    "철골", "콘크리트", "시방서", "표준", "절차", "점검", "정비", "보수", "교체",
+    "발주", "견적", "계약", "보고서", "출장", "회사", "사무실", "부서", "협력사",
+    "도급", "안전", "품의", "공정률", "기성", "원가", "매출", "엔지니어링", "시운전",
+    "구조", "기계", "전기", "계장",
+  ],
+  meal: [
+    "식사", "점심", "저녁", "아침", "밥", "카페", "맛집", "메뉴", "커피", "브런치",
+    "디저트", "배달", "외식", "식당", "찻집", "먹방", "런치", "디너", "예약", "주문",
+    "맛있", "배고",
+  ],
+  study: [
+    "공부", "강의", "자격증", "시험", "교재", "문제집", "학습", "인강", "과제", "복습",
+    "예습", "모의고사", "독서", "세미나", "교육", "특강", "면접", "필기", "실기", "인증",
+    "스터디",
+  ],
+  daily: [
+    "일상", "기분", "날씨", "운동", "산책", "약속", "쇼핑", "취미", "드라마", "영화",
+    "뉴스", "기사", "다이어리", "생각", "메모", "친구", "동네", "장보기",
+  ],
+};
+
+export const TYPE_RULE_DEFAULTS = {
+  familySpeakers: [], workSpeakers: [], familyShareMin: 0.35, minScore: 1.5, defaultFallback: "daily",
+};
+
+const KW_ASCII_RE = /^[0-9a-z .+\-]+$/;
+const LABEL_SPEAKER_RE = /^화자\s*\d*$/;
+const TYPE_ORDER = ["meeting", "work", "family", "meal", "daily", "study", "etc"];
+
+function normPerson(s) { return String(s ?? "").replace(/\s+/g, "").trim().toLowerCase(); }
+
+/* 화자 이름이 명단에 있나 — 정확히 같거나(공백 무시), 성이 앞에 붙은 `김하늘`처럼 명단 이름으로 끝나거나 시작하면 같은 사람으로 본다. */
+function inPeople(name, set) {
+  const n = normPerson(name);
+  if (!n || !set || !set.size) return false;
+  if (set.has(n)) return true;
+  for (const p of set) {
+    if (p.length >= 2 && (n.endsWith(p) || n.startsWith(p))) return true;
+  }
+  return false;
+}
+
+function kwPresent(text, term) {
+  const t = String(term || "").toLowerCase().trim();
+  if (!t) return false;
+  if (KW_ASCII_RE.test(t)) {
+    const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![0-9a-z])${esc}(?![0-9a-z])`).test(text);
+  }
+  return text.includes(t);
+}
+
+function typeText(segments = [], summary = {}, title = "") {
+  const parts = [];
+  if (title) parts.push(String(title));
+  for (const s of segments || []) if (s?.text) parts.push(String(s.text));
+  if (summary && typeof summary === "object") {
+    parts.push(summary.title || "", summary.one_line || "");
+    for (const k of ["bullets", "agenda", "decisions", "keywords"]) {
+      for (const x of summary[k] || []) parts.push(String(x || ""));
+    }
+    for (const a of summary.actions || []) {
+      parts.push(a && typeof a === "object" ? `${a.owner || ""} ${a.task || ""}` : String(a || ""));
+    }
+  }
+  return parts.filter(Boolean).join("\n").toLowerCase();
+}
+
+function speakerRowsOf(segments = [], speakerNames = {}, autoNames = {}) {
+  const rows = [];
+  const sn = speakerNames && typeof speakerNames === "object" ? speakerNames : {};
+  const an = autoNames && typeof autoNames === "object" ? autoNames : {};
+  for (const s of segments || []) {
+    const lab = String(s?.speaker ?? s?.speakerLabel ?? "").trim();
+    let name = "";
+    let cand = sn[lab];
+    if (cand == null && !lab) cand = Object.prototype.hasOwnProperty.call(sn, "*") ? sn["*"] : sn[""];
+    if (typeof cand === "string" && cand.trim()) name = cand.trim();
+    if (!name) {
+      let a = an[lab];
+      if (a == null && !lab) a = Object.prototype.hasOwnProperty.call(an, "*") ? an["*"] : an[""];
+      if (typeof a === "string") name = a.trim();
+      else if (a && typeof a === "object") name = String(a.name || "").trim();
+    }
+    if (!name && lab && !LABEL_SPEAKER_RE.test(lab) && lab !== "화자") name = lab;
+    const st = Number(s?.start || 0);
+    const en = s?.end != null ? Number(s.end) : null;
+    const dur = en != null && Number.isFinite(en) ? Math.max(0.5, en - st) : 2.0;
+    rows.push({ name, dur, lab });
+  }
+  return rows;
+}
+
+/* 전사문·요약·화자(사용자 지정 + 자동 매칭) 로 메인 유형(type)을 정한다.
+   근거가 약하면 work 를 기본값으로 쓰지 않고 daily(또는 텍스트가 없으면 etc)로 둔다. */
+export function classifyType({ segments = [], summary = {}, speakerNames = {}, autoNames = {}, rules = {}, llmType = "", title = "" } = {}) {
+  const r = { ...TYPE_RULE_DEFAULTS };
+  if (rules && typeof rules === "object") {
+    if (rules.familySpeakers != null) r.familySpeakers = rules.familySpeakers;
+    if (rules.workSpeakers != null) r.workSpeakers = rules.workSpeakers;
+    if (rules.familyShareMin != null) r.familyShareMin = rules.familyShareMin;
+    if (rules.minScore != null) r.minScore = rules.minScore;
+    if (rules.defaultFallback != null) r.defaultFallback = rules.defaultFallback;
+    if (rules.family_speakers != null) r.familySpeakers = rules.family_speakers;
+    if (rules.work_speakers != null) r.workSpeakers = rules.work_speakers;
+    if (rules.family_share_min != null) r.familyShareMin = rules.family_share_min;
+    if (rules.min_score != null) r.minScore = rules.min_score;
+    if (rules.default_fallback != null) r.defaultFallback = rules.default_fallback;
+  }
+  const famSet = new Set((r.familySpeakers || []).map(normPerson).filter(Boolean));
+  const workSet = new Set((r.workSpeakers || []).map(normPerson).filter(Boolean));
+  const text = typeText(segments, summary, title);
+  const hits = {};
+  for (const k of Object.keys(TYPE_KEYWORDS)) hits[k] = TYPE_KEYWORDS[k].filter((w) => kwPresent(text, w)).length;
+  const rows = speakerRowsOf(segments, speakerNames, autoNames);
+  const totalDur = rows.reduce((a, b) => a + b.dur, 0);
+  const share = (set) => {
+    if (!set.size || totalDur <= 0) return 0;
+    return rows.filter((x) => inPeople(x.name, set)).reduce((a, b) => a + b.dur, 0) / totalDur;
+  };
+  const familyShare = share(famSet);
+  const workShare = share(workSet);
+  const named = new Set(rows.filter((x) => x.name || x.lab).map((x) => normPerson(x.name) || `lab:${x.lab}`));
+  const speakerCount = named.size;
+  const minScore = Number(r.minScore ?? 1.5) || 1.5;
+  const famMin = Number(r.familyShareMin ?? 0.35) || 0.35;
+  const scores = {};
+  for (const k of TYPE_ORDER) scores[k] = Number(hits[k] || 0);
+  if (familyShare > 0) scores.family += 3.0 * familyShare + (familyShare >= 0.5 ? 1.0 : 0);
+  if (workShare > 0) scores.work += 2.0 * workShare;
+  if ((hits.meeting || 0) >= 1 && speakerCount >= 2) scores.meeting += 1.5;
+  if (speakerCount >= 3 && ((hits.meeting || 0) + (hits.work || 0)) >= 2) scores.meeting += 1.0;
+  const lt = String(llmType || "").trim().toLowerCase();
+  if (TYPE_ORDER.includes(lt) && (lt !== "work" || (hits.work || 0) > 0 || workShare >= 0.4)) scores[lt] += 0.75;
+  let best = TYPE_ORDER[0];
+  for (const k of TYPE_ORDER) {
+    if (scores[k] > scores[best] || (scores[k] === scores[best] && TYPE_ORDER.indexOf(k) < TYPE_ORDER.indexOf(best))) best = k;
+  }
+  const bestScore = scores[best] || 0;
+  let chosen = null, reason = "";
+  if (bestScore >= minScore && best !== "work") { chosen = best; reason = `rules:${best}`; }
+  else if (best === "work" && bestScore >= minScore && ((hits.work || 0) > 0 || workShare > 0)) { chosen = "work"; reason = "rules:work"; }
+  if (!chosen && familyShare >= famMin) { chosen = "family"; reason = `family_speaker_share=${familyShare.toFixed(2)}`; }
+  if (!chosen && TYPE_ORDER.includes(lt) && lt !== "work" && lt !== "etc") { chosen = lt; reason = "llm_prior"; }
+  if (!chosen && (hits.work || 0) > 0) { chosen = "work"; reason = "work_keyword"; }
+  if (!chosen) {
+    if (text.trim().length < 8) { chosen = "etc"; reason = "no_text"; }
+    else {
+      const fb = String(r.defaultFallback || "daily");
+      chosen = TYPE_ORDER.includes(fb) && fb !== "work" ? fb : "daily";
+      reason = "fallback";
+    }
+  }
+  return {
+    type: chosen, scores, hits, familyShare: Number(familyShare.toFixed(3)), workShare: Number(workShare.toFixed(3)),
+    speakerCount, reason,
+  };
+}
+
+/* 기록 하나의 유형을 다시 평가한다 — 사용자가 직접 고른(typeLocked) 녹음은 그대로 둔다. */
+export function reclassifyRecord(rec, rules = {}, llmType = "") {
+  if (!rec) return "etc";
+  if (rec.typeLocked === true || rec.type_locked === true) return rec.type || "etc";
+  const res = classifyType({
+    segments: rec.segments || [], summary: rec.summary || {},
+    speakerNames: rec.speakerNames || rec.speaker_names || {},
+    autoNames: rec.speakerAuto || rec.speaker_names_auto || {},
+    rules, llmType, title: rec.title || "",
+  });
+  return res.type;
+}
+
+/* ──────────────────────────── v2.0.0 녹음 위치(location) ────────────────────────────
+   드라이브 JSON 의 location: { lat, lng, accuracy_m, place_name, source, captured_at }.
+   좌표는 화면에 숫자로 노출하지 않고, 배지는 짧은 장소명(📍 송도동)만 보여 준다. */
+export function normalizeLocation(loc) {
+  if (!loc || typeof loc !== "object") return null;
+  const lat0 = Number(loc.lat), lng0 = Number(loc.lng);
+  const hasCoords = Number.isFinite(lat0) && Number.isFinite(lng0) && Math.abs(lat0) <= 90 && Math.abs(lng0) <= 180
+    && !(lat0 === 0 && lng0 === 0);
+  const place = String(loc.place_name || loc.place || "").replace(/\s+/g, " ").trim().slice(0, 40);
+  if (!hasCoords && !place) return null;
+  const acc0 = Number(loc.accuracy_m ?? loc.accuracy);
+  return {
+    lat: hasCoords ? lat0 : null,
+    lng: hasCoords ? lng0 : null,
+    accuracy_m: hasCoords && Number.isFinite(acc0) && acc0 >= 0 ? acc0 : null,
+    place_name: place,
+    source: String(loc.source || "").slice(0, 24),
+    captured_at: loc.captured_at ? String(loc.captured_at).slice(0, 40) : null,
+  };
+}
+
+/* 카드·상세에 보여 줄 짧은 위치 글자 — 장소명이 없으면 '위치'(좌표 숫자는 노출하지 않는다). */
+export function placeLabelOf(loc) {
+  const n = normalizeLocation(loc);
+  if (!n) return "";
+  if (n.place_name) return n.place_name;
+  return n.lat != null ? "위치" : "";
+}
+
+/* 탭하면 여는 지도 링크 — 좌표가 있으면 좌표, 없으면 장소명 검색. */
+export function mapUrlFor(loc) {
+  const n = normalizeLocation(loc);
+  if (!n) return "";
+  if (n.lat != null) return `https://www.google.com/maps/search/?api=1&query=${n.lat.toFixed(5)},${n.lng.toFixed(5)}`;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(n.place_name)}`;
 }

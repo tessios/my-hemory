@@ -75,5 +75,6 @@ test("앱: 화자 이름 시트가 제안 이름을 미리 채운다(U5 최소�
 });
 
 test("버전은 1.8.7 이상", () => {
-  assert.ok(Number(ver.version.split(".")[1]) >= 8, ver.version);
+  const [maj, min] = ver.version.split(".").map(Number);
+  assert.ok(maj > 1 || (maj === 1 && min >= 8), ver.version);
 });

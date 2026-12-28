@@ -18,11 +18,12 @@ import {
   sessionTag, sessionStartMs, UNKNOWN_SPEAKER, recordingBase, groupPartsByTag, recTagName, speakerSummary,
   representativeSegments, speakerAssignmentsOf, previewWindow, previewRateFor,
   voiceStatusView, voiceNeedText, voiceProgressText,
+  classifyType, reclassifyRecord, normalizeLocation, placeLabelOf, mapUrlFor,
 } from "./pure.js";
 import { sensorResumePlan, sensorQuietLabel, SENSOR_QUIET_MS, autoMicPlan, micGuide, queueDue, speechLabel, faceChipStatus } from "./lifecycle.js";
 import {
   $, $$, esc, fmtClock, fmtDuration, fmtDay, fmtTime, dayKey, fmtMoment,
-  toast, haptic, debounce, uid, stamp, localSettings, saveSettings,
+  toast, haptic, debounce, uid, stamp, localSettings, saveSettings, sleep,
 } from "./util.js";
 
 const S = {
@@ -40,20 +41,21 @@ const S = {
   recordingSheet: null,
   sheet: null,
   day: dateKeyOf(new Date()),                 // 타임라인이 보여 주는 날
-  auto: { on: false, pending: false, stopping: false, failAt: 0, startedAt: 0, type: "work", timer: null, gestureBound: false },
+  auto: { on: false, pending: false, stopping: false, failAt: 0, startedAt: 0, type: "daily", timer: null, gestureBound: false },
   sel: { on: false, ids: new Set() },          // 타임라인 선택 모드
-  seg: { index: 0, startAt: 0, timer: null, type: "work", rotating: null, speechTotal: 0 },  // 30분 세그먼트
+  seg: { index: 0, startAt: 0, timer: null, type: "daily", rotating: null, speechTotal: 0, loc: null },  // 30분 세그먼트 + 위치
   segSession: null,                            // 로컬 적립 중인 녹음 세션 메타
   mic: { warn: false, denied: false, nextTry: 0, armed: false, resumeAt: 0, guideShown: false, trying: false },   // 마이크 연결 유지 감시
   queue: { count: 0, fails: 0, lastTry: 0, busy: false },   // 드라이브 업로드 재전송 큐
   week: [],                                    // 현재 주간 바
-  resume: { armed: false, kind: "", type: "work", at: 0 },   // 앱을 나갔다 돌아와 이어서 녹음할 대기
-  res: { on: false, type: "work", startedAt: 0, title: "" },  // 이어서 녹음(세션 연결) 중
+  resume: { armed: false, kind: "", type: "daily", at: 0 },   // 앱을 나갔다 돌아와 이어서 녹음할 대기
+  res: { on: false, type: "daily", startedAt: 0, title: "" },  // 이어서 녹음(세션 연결) 중
   recSheet: null,                              // 열려 있는 녹음 시트
   recStop: null,                               // 그 시트의 정지·저장 핸들러
   spkNames: {},                                // 화자 이름 표 { 기록 base: { 라벨: 이름 } } (v1.8)
   voice: { status: null, fetchedAt: 0, sig: "" },   // 목소리 색인 표본 현황(경량 status, v1.9.5)
   lastSave: { durable: false, base: "" },      // 마지막 저장의 '기기 보관' 여부 — parts 정리 판단용
+  geo: { loc: null, pending: null, at: 0 },    // v2.0.0 녹음 시작 시 잡은 위치(navigator.geolocation, best-effort)
 };
 
 /* ── 예약 녹음(요일·시간) ─────────────────────────────── */
@@ -64,7 +66,7 @@ function defaultSchedule() {
   const day = (on) => ({ on, start: on ? "09:00" : "10:00", end: on ? "18:00" : "18:00" });
   const days = {};
   for (const k of DAY_KEYS) days[k] = day(k !== "sun" && k !== "sat");
-  return { enabled: false, type: "work", days };
+  return { enabled: false, type: "daily", days };
 }
 
 function getSchedule() {
@@ -484,7 +486,7 @@ async function resumeAfterBackground() {
         toast("앱을 나갔던 시간이 길어 이어서 녹음은 마쳤습니다", 2600);
       } else if (rp.action === "auto") {
         await resumeMicAfterBackground();           // 살아 있으면 그대로, 끊겼으면 조용히 다시 연다
-        const ok = await startResumedRecording({ type: S.resume.type || "work" });
+        const ok = await startResumedRecording({ type: S.resume.type || "daily" });
         if (!ok) armResumeGesture();
         renderFlipChip();
         return;
@@ -717,8 +719,8 @@ async function startFaceRecording() {
   S.face.startedAt = Date.now();
   S.face.pending = false;
   noteRecordingStart(new Date(S.face.startedAt).toISOString());
-  beginLocalSession({ title: `뒤집어 녹음 ${fmtTime(new Date().toISOString())}`, type: "work" });
-  startSegTimer("work", S.face.startedAt);
+  beginLocalSession({ title: `뒤집어 녹음 ${fmtTime(new Date().toISOString())}`, type: "daily" });
+  startSegTimer("daily", S.face.startedAt);
   if (!flip.active) flip.adopt();     // 탭으로 시작한 경우에도 들면 자동 저장되도록
   haptic(16);
   showSleepOverlay();
@@ -940,6 +942,88 @@ function wireRecorder() {
   });
 }
 
+/* ── v2.0.0 녹음 위치(geolocation) ─────────────────────────────────
+   녹음 시작 시 현재 위치를 best-effort 로 한 번 잡아 둔다.
+   · 설정(localSettings().location !== false)이 기본 ON — 사용자가 끄면 요청하지 않는다.
+   · 권한 거부·타임아웃·미지원이면 조용히 null — 녹음 시작·저장을 절대 막지 않는다.
+   · 위치는 드라이브 `_inbox` 에 오디오 옆 `<base>.loc.json` sidecar 로 올라간다. */
+function locationPref() { return localSettings().location !== false; }
+
+function captureLocation() {
+  if (S.mode !== "live" || !locationPref()) return Promise.resolve(null);
+  try {
+    const g = navigator.geolocation;
+    if (!g || typeof g.getCurrentPosition !== "function") return Promise.resolve(null);
+    const p = new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        if (v) { S.geo.loc = v; S.geo.at = Date.now(); }
+        resolve(v);
+      };
+      try {
+        g.getCurrentPosition(
+          (pos) => {
+            const lat = Number(pos?.coords?.latitude), lng = Number(pos?.coords?.longitude);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return finish(null);
+            finish({ lat, lng, accuracy_m: Math.round(Number(pos?.coords?.accuracy) || 0), captured_at: new Date().toISOString(), source: "pwa" });
+          },
+          () => finish(null),
+          { enableHighAccuracy: false, timeout: 8000, maximumAge: 120000 },
+        );
+      } catch { finish(null); }
+      setTimeout(() => finish(null), 8500);
+    });
+    S.geo.pending = p;
+    return p;
+  } catch { return Promise.resolve(null); }
+}
+
+function freshLocation(loc) {
+  const n = normalizeLocation(loc);
+  if (!n) return null;
+  if (n.captured_at) {
+    const t = Date.parse(n.captured_at);
+    if (Number.isFinite(t) && Date.now() - t > 6 * 3600 * 1000) return null;   // 6시간 지난 위치는 쓰지 않는다
+  }
+  return n;
+}
+
+function currentLocation() { return freshLocation(S.geo.loc); }
+
+/* 지금 시작한 30분 구간의 위치를 잡아 둔다(비동기·비차단). */
+function captureLocationForSegment() {
+  const idx = S.seg.index;
+  S.seg.loc = null;
+  captureLocation().then((loc) => {
+    if (loc && S.seg.index === idx) S.seg.loc = loc;
+  }).catch(() => {});
+}
+
+/* 저장할 때 이 구간의 위치 — 시작 시 요청이 아직 안 끝났으면 잠깐(최대 2.5초) 기다린다. */
+async function segmentLocation() {
+  if (S.seg.loc) return freshLocation(S.seg.loc);
+  if (S.geo.pending) {
+    try { await Promise.race([S.geo.pending, sleep(2500)]); } catch {}
+  }
+  return freshLocation(S.seg.loc || S.geo.loc);
+}
+
+/* `_inbox` 의 오디오 옆에 위치 sidecar(`<base>.loc.json`)를 올린다 — 실패해도 녹음 저장은 계속. */
+async function uploadLocationSidecar(base, parent, loc) {
+  const n = normalizeLocation(loc);
+  if (!n || !base || !parent) return true;
+  const name = `${base}.loc.json`;
+  try {
+    const dup = await drive.findByName(name).catch(() => null);
+    if (dup) return true;
+    const payload = { ...n, source: n.source || "pwa" };
+    await drive.upload(new Blob([JSON.stringify(payload)], { type: "application/json" }), name, parent, { mimeType: "application/json" });
+    return true;
+  } catch { return false; }
+}
+
 /* ── 30분 세그먼트 ─────────────────────────────────────────
    녹음을 끊지 않고(같은 스트림·게이트) MediaRecorder 만 교체해
    30분 블록으로 타임라인에 쌓는다. */
@@ -948,8 +1032,9 @@ function startSegTimer(type, startedAt = Date.now()) {
   S.seg.index = 0;
   S.seg.speechTotal = 0;          // v1.8.9: 회전해도 '지금까지 말한 합계'는 따로 남긴다
   S.seg.startAt = startedAt;
-  S.seg.type = type || "work";
+  S.seg.type = type || "daily";
   S.seg.timer = setInterval(() => { segTick().catch(() => {}); }, 1000);
+  captureLocationForSegment();    // v2.0.0 — 녹음 시작 시 현재 위치 기록(실패해도 조용히 스킵)
 }
 function stopSegTimer() {
   clearInterval(S.seg.timer);
@@ -984,10 +1069,12 @@ async function segRotate({ stream = null } = {}) {
     let out = null;
     try { out = await p; } catch (e) { console.warn("rotate failed", e); }
     if (!out || !out.blob?.size) return null;
+    const segLoc = await segmentLocation();          // v2.0.0 — 이 구간의 위치(시작 시 잽은 것)
     const index = S.seg.index;
     const endAt = Date.now();
     S.seg.index = index + 1;
     S.seg.startAt = endAt;
+    captureLocationForSegment();                     // 다음 구간의 위치를 새로 잽는다
     S.seg.speechTotal = (S.seg.speechTotal || 0) + (out.speechSec || 0);
     const label = segmentRangeLabel(startAt, endAt);
     const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad, coverage: out.speechCoverage ?? 1 });
@@ -998,7 +1085,7 @@ async function segRotate({ stream = null } = {}) {
       await saveRecordingFast({
         blob: out.blob, duration: out.duration, mime: out.mime, title,
         type: S.seg.type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, recTag: out.tag || null,
-        started_at: new Date(startAt).toISOString(),
+        started_at: new Date(startAt).toISOString(), loc: segLoc,
         segment: { index, start: new Date(startAt).toISOString(), end: new Date(endAt).toISOString(), label },
       });
       toast(`${label} 구간을 저장했습니다`);
@@ -1016,9 +1103,10 @@ async function segRotate({ stream = null } = {}) {
 async function saveRecordedOut(out, { title, type, startedAt, segment } = {}) {
   const verdict = silentVerdict({ maxRms: out.maxRms, durationSec: out.duration, speechSec: out.speechSec, vad: out.vad, coverage: out.speechCoverage ?? 1 });
   const finalTitle = verdict.silent ? `${title} · 무음` : title;
+  const loc = await segmentLocation();          // v2.0.0 — 이 구간의 위치
   await saveRecordingFast({
     blob: out.blob, duration: out.duration, mime: out.mime, title: finalTitle,
-    type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, started_at: startedAt, segment, recTag: out.tag || null,
+    type, speechSec: out.speechSec, speechFromSec: out.speechFromSec, started_at: startedAt, segment, recTag: out.tag || null, loc,
   });
   if (verdict.silent) {
     toast(verdict.reason === "no_signal"
@@ -1055,7 +1143,7 @@ async function stopFaceRecording(save = true) {
     : `${label} 녹음`;
   try {
     await saveRecordedOut(out, {
-      title, type: "work",
+      title, type: "daily",
       startedAt: new Date(segStart).toISOString(),
       segment: { index: segIndex, start: new Date(segStart).toISOString(), end: new Date(endAt).toISOString(), label },
     });
@@ -1092,7 +1180,7 @@ function renderResBar() {
   $("#res-stop", bar).addEventListener("click", () => stopResumedRecording({ reason: "manual" }));
 }
 
-async function startResumedRecording({ type = "work" } = {}) {
+async function startResumedRecording({ type = "daily" } = {}) {
   if (S.mode !== "live" || S.res.on || _resStarting || !recorderIdle()) return false;
   _resStarting = true;               // v1.9.9: await 사이 같은 시작(pointerup→click)이 두 번 들어와도 하나만
   try {
@@ -1108,7 +1196,7 @@ async function startResumedRecording({ type = "work" } = {}) {
     }
     S.resume.armed = false;
     S.res.on = true;
-    S.res.type = TYPES[type] ? type : "work";
+    S.res.type = TYPES[type] ? type : "daily";
     S.res.startedAt = Date.now();
     noteRecordingStart(new Date(S.res.startedAt).toISOString());
     beginLocalSession({ title: `이어서 녹음 ${fmtTime(new Date().toISOString())}`, type: S.res.type });
@@ -1141,7 +1229,7 @@ async function stopResumedRecording({ reason = "end" } = {}) {
   try {
     await saveRecordedOut(out, {
       title: segIndex === 0 ? `이어서 녹음 ${fmtTime(new Date(segStart).toISOString())}` : `${label} 녹음`,
-      type: S.res.type || "work",
+      type: S.res.type || "daily",
       startedAt: new Date(segStart).toISOString(),
       segment: { index: segIndex, start: new Date(segStart).toISOString(), end: new Date(endAt).toISOString(), label },
     });
@@ -1171,7 +1259,7 @@ function armResumeGesture() {
       const ok = await ensureMicStandby({ gesture: true });
       if (!ok) return;
       detach();
-      await startResumedRecording({ type: S.resume.type || "work" });
+      await startResumedRecording({ type: S.resume.type || "daily" });
     } finally { busy = false; }
   };
   events.forEach((t) => document.addEventListener(t, once, true));
@@ -1847,6 +1935,8 @@ function normalizeDemo(r, i) {
     type: TYPES[r.type] ? r.type : "etc",
     started_at: started,
     duration_sec: r.duration_sec || 0,
+    location: normalizeLocation(r.location),
+    typeLocked: r.type_locked === true,
     status: "done",
     summary: r.summary || {},
     speakers: r.speakers || [],
@@ -1929,6 +2019,7 @@ async function syncNow({ manual = false, auto = false } = {}) {
       if (filled.length) toast(`전사 완료 · ${filled[0].title}`, 2600);
     }
     flushSpeakerNames().catch(() => {});
+    flushTypeChanges().catch(() => {});
     if (manual) toast(`동기화 완료 · 기록 ${S.records.length}건`);
   } catch (e) {
     S.syncState = "idle";
@@ -2043,6 +2134,9 @@ function normalizeRecord(data, fileMeta, audioMeta) {
     fileId: fileMeta.id,
     modifiedTime: fileMeta.modifiedTime,
     segment: data.segment || null,
+    location: normalizeLocation(data.location),          // v2.0.0 — 없으면 null(기존 녹음 호환)
+    typeLocked: data.type_locked === true,               // 사용자가 직접 고른 유형(자동 재분류 금지)
+    typeEditedAt: data.type_edited_at || data.type_reclassified_at || "",
     audioId: audioMeta?.id || data.audio?.file_id || null,
     audioName: audioMeta?.name || data.audio?.file_name || null,
     webViewLink: fileMeta.webViewLink || null,
@@ -2326,8 +2420,10 @@ function renderDay() {
     const r = byId.get(b.id);
     const short = b.height < 128 || !!b.compact;
     const picked = S.sel.ids.has(r.id);
+    const place = placeLabelOf(r.location);
     return `<button class="blk ${r.status === "pending" ? "pending" : ""} ${picked ? "on" : ""}" data-id="${esc(r.id)}" data-short="${short ? 1 : 0}" data-compact="${b.compact ? 1 : 0}" style="top:${b.top}px;height:${b.height}px">
       <span class="blk-range">${esc(blockRangeLabel(r.started_at, r.duration_sec))}</span>
+      ${place ? `<span class="blk-loc" title="녹음 위치">📍 ${esc(place)}</span>` : ""}
       <span class="blk-wm">${CATEGORY_WORD[r.type] || "ETC"}</span>
       <span class="blk-title">${esc(r.title || "제목 없는 기록")}</span>
       <span class="blk-foot">${esc(blockFoot(r))}</span>
@@ -2769,6 +2865,16 @@ function openDetail(rec, opts = {}) {
   const bullets = (arr) => arr?.length ? `<ul class="bullets">${arr.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : "";
 
   let bodyHTML = "";
+  const place = placeLabelOf(rec.location);
+  const placeHref = rec.location ? mapUrlFor(rec.location) : "";
+  if (rec.status !== "pending" && S.mode === "live" && !rec.demo) {
+    bodyHTML += sec("유형", `<div class="chips type-picks" style="padding:0;flex-wrap:wrap">${Object.entries(TYPES).map(([k, v]) => `<button class="chip ${rec.type === k ? "on" : ""}" data-type="${k}" aria-pressed="${rec.type === k}">${v.label}</button>`).join("")}</div>
+      <p class="note" style="margin-top:8px">${rec.typeLocked ? "🔒 직접 고른 유형입니다 · 자동 분류에서 바꾸지 않습니다" : "화자·주제에 따라 자동으로 정해집니다. 직접 고르면 이 녹음은 고정됩니다."}</p>
+      ${rec.typeLocked ? '<button class="btn btn-ghost btn-block" id="btn-type-unlock" style="margin-top:8px">자동 분류로 되돌리기</button>' : ""}`);
+  }
+  if (place) {
+    bodyHTML += sec("위치", `<a class="loc-link" href="${esc(placeHref)}" target="_blank" rel="noopener">📍 ${esc(place)} <span style="color:var(--muted);font-weight:400">· 지도에서 열기</span></a>`);
+  }
   if (rec.status === "pending") {
     bodyHTML += sec("전사 대기", `<p class="oneline" style="font-size:15px;color:var(--muted)">${esc(rec.folderName === CONFIG.inboxFolder ? "아이폰에서 올린 파일입니다. 맥이 전사하면 요약과 전사문이 채워집니다." : "맥 전사 대기 중입니다. 전사가 끝나면 이 화면에 요약과 문장이 표시됩니다.")}</p>
       ${hasGemini() ? `<button class="btn btn-line btn-block" id="btn-quick-transcribe" style="margin-top:14px">지금 이 기기에서 전사하기</button>` : ""}`);
@@ -2843,10 +2949,24 @@ function openDetail(rec, opts = {}) {
 
   const sheet = openSheet({
     title: rec.title,
-    sub: `<span>${esc(metaBits.join(" · "))}</span><span class="tag ${rec.type === "meeting" ? "meeting" : ""}" style="margin-left:auto">${esc(t.label)}</span>`,
+    sub: `<span>${esc(metaBits.join(" · "))}</span>${place ? `<a class="loc-badge" href="${esc(placeHref)}" target="_blank" rel="noopener">📍 ${esc(place)}</a>` : ""}<span class="tag ${rec.type === "meeting" ? "meeting" : ""}" style="margin-left:auto">${esc(t.label)}${rec.typeLocked ? " 🔒" : ""}</span>`,
     body: bodyHTML,
     foot,
     tall: true,
+  });
+
+  /* v2.0.0 — 유형 수동 변경(칩). 바꾸면 type_locked=true 로 고정되어 자동 분류가 덮지 않는다. */
+  $$("[data-type]", sheet).forEach((b) => b.addEventListener("click", async () => {
+    const next = b.dataset.type;
+    if (!TYPES[next]) return;
+    if (rec.type === next && rec.typeLocked) return;
+    await setRecordType(rec, next, { locked: true });
+    openDetail(rec);
+  }));
+  $("#btn-type-unlock", sheet)?.addEventListener("click", async () => {
+    const next = reclassifyRecord(rec, localSettings().typeRules || {}, "");
+    await setRecordType(rec, TYPES[next] ? next : rec.type, { locked: false, reclassified: true });
+    openDetail(rec);
   });
 
   // 키워드 → 검색 이동
@@ -3021,9 +3141,81 @@ async function pushSpeakerNames(rec, names, segs = null, updatedAt = new Date().
      자동 추정이 색인에 다시 학습되면 틀린 이름이 스스로 강화된다(클로드 검토). */
   data.speaker_assignments = speakerAssignmentsOf(mappedSegs);
   data.speaker_assignments_updated_at = updatedAt;
+  /* v2.0.0 — 화자 이름이 새로 확정되면 유형(type)을 다시 평가한다(수동 고정 type_locked 는 보존) */
+  if (data.type_locked !== true && !rec.typeLocked) {
+    const nt = reclassifyRecord({ ...rec, speakerNames: names || {}, segments: mappedSegs, summary: rec.summary || {} }, localSettings().typeRules || {});
+    if (TYPES[nt] && nt !== data.type) { data.type = nt; data.type_reclassified_at = updatedAt; }
+  }
   const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
   if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
   return res;
+}
+
+/* ── v2.0.0 유형(type) 수동 변경 · 동기화 대기열 ───────────────────────
+   상세 시트의 유형 칩으로 바꾸면 type_locked=true 로 저장해 자동 분류가 덮어쓰지 않는다.
+   드라이브 반영이 실패하면 기기(localStorage)에 보관했다가 다음 동기화에 다시 보낸다. */
+function readTypePending() {
+  try { return JSON.parse(localStorage.getItem("hemory.typePending") || "{}") || {}; } catch { return {}; }
+}
+function saveTypePending(q) {
+  try { localStorage.setItem("hemory.typePending", JSON.stringify(q || {})); } catch {}
+}
+
+async function pushRecordType(rec, type, locked, updatedAt = new Date().toISOString()) {
+  const base = rec.base || rec.id;
+  const text = await drive.getText(rec.fileId);
+  const data = JSON.parse(text);
+  data.type = type;
+  data.type_edited_at = updatedAt;
+  if (locked) { data.type_locked = true; data.type_locked_at = updatedAt; }
+  else { delete data.type_locked; delete data.type_locked_at; data.type_reclassified_at = updatedAt; }
+  const res = await drive.updateText(rec.fileId, JSON.stringify(data, null, 2));
+  if (res?.modifiedTime) rec.modifiedTime = res.modifiedTime;
+  const q = readTypePending();
+  if (q[base]) { delete q[base]; saveTypePending(q); }
+  return res;
+}
+
+async function setRecordType(rec, type, { locked = true, reclassified = false } = {}) {
+  if (!rec || !TYPES[type]) return false;
+  if (rec.type === type && rec.typeLocked === !!locked) return true;
+  const updatedAt = new Date().toISOString();
+  rec.type = type;
+  rec.typeLocked = !!locked;
+  rec.typeEditedAt = updatedAt;
+  reindex();
+  renderTimeline();
+  if (S.tab === "search") renderSearch();
+  await store.putRecords([rec]).catch(() => {});
+  if (S.mode !== "live" || !rec.fileId || rec.demo) return true;
+  try {
+    await pushRecordType(rec, type, !!locked, updatedAt);
+    await store.putRecords([rec]).catch(() => {});
+    toast(reclassified ? `유형을 자동 분류로 되돌렸습니다 · ${TYPES[type].label}` : `유형을 '${TYPES[type].label}'로 고정했습니다`, 2200);
+    return true;
+  } catch (e) {
+    const q = readTypePending();
+    q[rec.base || rec.id] = { type, locked: !!locked, at: updatedAt };
+    saveTypePending(q);
+    toast("기기에는 저장했습니다 · 연결되면 드라이브에도 반영합니다", 3400);
+    return false;
+  }
+}
+
+/* 아직 드라이브 JSON 에 반영되지 않은 유형 변경을 다시 보낸다 */
+async function flushTypeChanges() {
+  if (S.mode !== "live") return;
+  const q = readTypePending();
+  for (const base of Object.keys(q).slice(0, 5)) {
+    const it = q[base];
+    const rec = S.records.find((r) => (r.base || r.id) === base);
+    if (!it || !rec?.fileId) continue;
+    try {
+      await pushRecordType(rec, it.type, !!it.locked, it.at || new Date().toISOString());
+      if (TYPES[it.type]) { rec.type = it.type; rec.typeLocked = !!it.locked; }
+      await store.putRecords([rec]).catch(() => {});
+    } catch { /* 다음 동기화에 다시 */ }
+  }
 }
 
 /* 이름을 붙이고 화면·기기·드라이브 JSON 에 함께 남긴다.
@@ -3039,6 +3231,12 @@ async function renameSpeaker(rec, label, name, segIndex = null) {
     : setSegmentSpan(rec.segmentSpans || [], seg?.start ?? null, seg?.end ?? null, name, segIndex);
   const updatedAt = new Date().toISOString();
   applyNamesToRecord(rec, nextNames, nextSegs, nextSpans);
+  /* v2.0.0 — 화자 이름이 새로 확정되면 유형(type)을 다시 평가한다(사용자가 고정한 typeLocked 는 그대로) */
+  let typeNote = "";
+  if (!rec.typeLocked) {
+    const nt = reclassifyRecord(rec, localSettings().typeRules || {});
+    if (TYPES[nt] && nt !== rec.type) { rec.type = nt; typeNote = ` · 유형 → ${TYPES[nt].label}`; }
+  }
   reindex();
   S.spkNames[base] = { names: nextNames, segments: nextSegs, spans: nextSpans, updated_at: updatedAt };   // 기기 보관
   await store.putRecords([rec]).catch(() => {});
@@ -3050,7 +3248,7 @@ async function renameSpeaker(rec, label, name, segIndex = null) {
   try {
     await pushSpeakerNames(rec, nextNames, nextSegs, updatedAt, nextSpans);
     await store.putRecords([rec]).catch(() => {});
-    toast(segIndex == null ? "화자 이름을 저장했습니다" : "이 문장의 화자를 저장했습니다", 2200);
+    toast((segIndex == null ? "화자 이름을 저장했습니다" : "이 문장의 화자를 저장했습니다") + typeNote, 2600);
     return true;
   } catch (e) {
     toast("기기에는 저장했습니다 · 연결되면 드라이브에도 반영합니다", 3600);
@@ -3847,6 +4045,20 @@ async function refreshVoiceStatus({ force = false } = {}) {
   if (S.mode !== "live" || !drive.hasSession) return false;
   if (!force && S.voice.fetchedAt && Date.now() - S.voice.fetchedAt < VOICE_STATUS_REFRESH_MS) return false;
   try {
+    /* v2.0.0 — 맥 파이프라인이 올린 개인 분류 규칙(가족 화자 명단 등)을 기기에 반영한다.
+       공개 저장소엔 이름이 없고, 개인 드라이브 `_state/type_rules.json` 에서만 내려온다. */
+    try {
+      const trTxt = await drive.stateText("type_rules.json");
+      if (trTxt) {
+        const tr = JSON.parse(trTxt);
+        const nextTr = {
+          familySpeakers: Array.isArray(tr?.family_speakers) ? tr.family_speakers : [],
+          workSpeakers: Array.isArray(tr?.work_speakers) ? tr.work_speakers : [],
+          familyShareMin: tr?.family_share_min, minScore: tr?.min_score, defaultFallback: tr?.fallback || "daily",
+        };
+        if (JSON.stringify(nextTr) !== JSON.stringify(localSettings().typeRules || {})) saveSettings({ typeRules: nextTr });
+      }
+    } catch (e) { console.warn("type rules", e); }
     const txt = await drive.stateText("voiceprint_status.json");
     S.voice.fetchedAt = Date.now();
     if (!txt) return false;
@@ -4004,6 +4216,13 @@ async function renderSettings() {
     <b>마이크는 한 번 열면 계속 들고 있습니다</b> — 그래서 두 번째·세 번째 엎기에도 다시 세팅할 필요가 없습니다. 앱을 잠깐 <b>나갔다 돌아와도</b> 마이크·센서를 다시 묻지 않고 이어 씁니다(트랙이 살아 있으면 그대로, iOS가 끊었으면 조용히 다시 연결). 대기 중에는 아이폰 상단에 <b>주황색 마이크 표시</b>가 남습니다(소리를 담고 있지는 않습니다). 전화·화면 잠금으로 끊겨 상태가 바뀌면 이 화면의 <b>마이크 다시 연결</b>을 누르거나 화면을 한 번 탭하면 됩니다.</p>
   </div>
 
+  <div class="sgroup" id="sgroup-loc">
+    <h2>녹음 위치</h2>
+    <div class="srow"><span class="k">녹음 시작 시 현재 위치 기록</span>
+      <button class="sw" id="s-loc-on" role="switch" aria-checked="${locationPref() ? "true" : "false"}" aria-label="녹음 위치 기록"><i></i></button></div>
+    <p class="note">켜 두면 녹음 시작 순간의 위치를 한 번 잡아 타임라인 카드·상세에 <b>📍 장소명</b>(예: 송도동)으로 보여 줍니다. 좌표 숫자는 화면에 표시하지 않고, 배지를 탭하면 지도가 열립니다. 권한을 거부하거나 위치를 못 잡아도 녹음은 그대로 진행됩니다. 아이폰 음성 메모는 단축어에서 위치를 함께 저장해야 붙습니다.</p>
+  </div>
+
   <div class="sgroup">
     <h2>데이터</h2>
     <div class="srow"><span class="k">기록</span><span class="v">${S.records.length}건 (이 기기 캐시)</span></div>
@@ -4065,6 +4284,14 @@ async function renderSettings() {
   $("#s-demo-exit")?.addEventListener("click", () => { S.mode = null; S.records = []; location.reload(); });
   $("#s-guide")?.addEventListener("click", openShortcutGuide);
   bindVoiceNeedButtons(body);
+
+  /* 녹음 위치 토글(v2.0.0) */
+  $("#s-loc-on")?.addEventListener("click", () => {
+    const next = !locationPref();
+    saveSettings({ location: next });
+    renderSettings();
+    toast(next ? "녹음 위치 기록을 켰습니다" : "녹음 위치 기록을 껐습니다");
+  });
 
   /* 예약 녹음 */
   $("#s-sch-on").addEventListener("click", () => {
@@ -4160,6 +4387,7 @@ async function openShortcutGuide() {
     "3) 단축어 앱 > + > 'Hemory에 저장' > 음성 녹음 찾기(최신 1개) > 파일 저장(Google 드라이브 > " + inbox + ")",
     "4) 단축어 앱 > 자동화 > + > 앱 > 음성 메모 > 닫힐 때 > 실행 전 확인 끔 > 'Hemory에 저장'",
     "5) 녹음 끝: 음성 메모를 닫으면 _inbox로 자동 저장 → 맥이 전사",
+    "6) (위치·선택) 단축어에 '현재 위치 가져오기' → 텍스트로 ‘위도, 경도’(또는 장소명) 만들기 → iCloud Drive/hemory 폴더에 녹음과 같은 이름의 <녹음이름>.loc.txt 로 저장하면 맥이 위치를 붙입니다. 없어도 녹음은 그대로 저장됩니다.",
     "폴더: " + inboxUrl,
   ].join("\n");
   const sheet = openSheet({
@@ -4182,6 +4410,7 @@ async function openShortcutGuide() {
         <div class="guide-step"><b>2</b><span>(선택) <b>이름 설정</b>을 붙여 파일 이름 앞에 날짜·시간을 넣어도 됩니다. 안 해도 맥이 m4a의 녹음 시각을 읽습니다.</span></div>
         <div class="guide-step"><b>3</b><span><b>파일 저장</b> 추가 → <b>저장 위치 묻기</b> 끄기 → 서비스 위치 <b>Google 드라이브</b> → 경로 <b>${esc(inbox)}</b> 선택 → <b>덮어쓰기 확인</b> 끄기.</span></div>
         <div class="guide-step"><b>4</b><span>단축어 앱 → 하단 <b>자동화</b> → <b>+</b> → <b>앱</b> → <b>음성 메모</b> → <b>닫힐 때</b>(종료될 때) → <b>실행 전 확인</b> 끄기 → 다음 동작 <b>Hemory에 저장</b>.</span></div>
+        <p class="note"><b>녹음 위치(선택 · v2.0.0)</b> — 오디오 파일 자체에는 GPS 가 없어서, 단축어에 <b>현재 위치 가져오기</b>를 한 번 더하면 위치가 붙습니다. 방법: 단축어에 <b>현재 위치 가져오기</b> → <b>텍스트</b>에 위도·경도(예: <b>37.4118, 126.6115</b>) 또는 장소명(예: <b>송도동</b>)을 넣고 → <b>파일 저장</b>(iCloud Drive → hemory) 이름을 <b>&lt;녹음 파일 이름&gt;.loc.txt</b>(예: <b>20261228-1530_work_abc.loc.txt</b>)로 하면 맥이 짝지어 읽습니다. 위치가 없어도 녹음·전사는 그대로 진행됩니다.</p>
         <p class="note">이제 동작 버튼으로 녹음 → 멈춤 → 음성 메모를 닫으면 파일이 자동으로 <b>_inbox</b>에 올라갑니다. 화면은 계속 꺼져 있어도 됩니다.<br>
         <b>음성 녹음 찾기</b>가 단축어 목록에 없으면: 단축어 수정 → ⓘ(정보) → <b>공유 시트에 표시</b>를 켜고 입력 유형을 <b>오디오·파일</b>로 둔 다음, 음성 메모에서 녹음 선택 → <b>공유</b> → <b>Hemory에 저장</b>을 누르세요(2탭).<br>
         <b>파일 저장</b>에 Google 드라이브가 안 보이면 파일 앱 → 둘러보기 → <b>편집</b>에서 Google 드라이브를 켜 주세요.</p>
@@ -4403,8 +4632,8 @@ function openRecorder({ autoStart = false } = {}) {
       haptic(12);
       // 30분마다 끊어 저장 + 기기 선저장 (수동 녹음도 동일하게)
       noteRecordingStart();
-      beginLocalSession({ title: `새 녹음 ${fmtTime(new Date().toISOString())}`, type: localSettings().lastType || "work" });
-      startSegTimer(localSettings().lastType || "work", Date.now());
+      beginLocalSession({ title: `새 녹음 ${fmtTime(new Date().toISOString())}`, type: localSettings().lastType || "daily" });
+      startSegTimer(localSettings().lastType || "daily", Date.now());
       mainBtn.textContent = "정지";
       mainBtn.classList.add("stop");
       pauseBtn.disabled = false;
@@ -4493,7 +4722,7 @@ async function quickSaveFromSheet() {
   try {
     await saveRecordedOut(out, {
       title: segIndex === 0 ? `새 녹음 ${fmtTime(new Date(segStart).toISOString())}` : `${label} 녹음`,
-      type: localSettings().lastType || "work",
+      type: localSettings().lastType || "daily",
       startedAt: new Date(segStart).toISOString(),
       segment: { index: segIndex, start: new Date(segStart).toISOString(), end: new Date(endAt).toISOString(), label },
     });
@@ -4519,11 +4748,11 @@ function showSaveForm(sheet, out, area, done) {
     <div style="font-size:11.5px;color:var(--muted-2);margin-top:8px;text-align:center">${recInfo(out)}</div>
   </div>`;
 
-  let type = "work";
+  let type = "daily";
   const chips = $$("#rec-types .chip", area);
   const setType = (t) => { type = t; chips.forEach((c) => c.classList.toggle("on", c.dataset.t === t)); };
   chips.forEach((c) => c.addEventListener("click", () => setType(c.dataset.t)));
-  setType("work");
+  setType("daily");
 
   $("#rec-save", area).addEventListener("click", async (e) => {
     const btn = e.currentTarget;
@@ -4579,6 +4808,8 @@ async function saveRecording({ blob, duration, mime, name, title, type, speechSe
     segments: [],
     created_at: new Date().toISOString(),
   };
+  const legacyLoc = currentLocation();            // v2.0.0 — 녹음 시작에 잡아 둔 현재 위치(없으면 안 넣음)
+  if (legacyLoc) meta.location = legacyLoc;
 
   if (S.mode !== "live") {
     toast("데모에서는 저장되지 않습니다");
@@ -4605,6 +4836,12 @@ async function saveRecording({ blob, duration, mime, name, title, type, speechSe
         status: "done",
         engine: { asr: "gemini", model: CONFIG.geminiModel, summarized_by: "gemini" },
       });
+      /* v2.0.0: 유형은 LLM 값을 그대로 쓰지 않고 화자·주제 규칙으로 한 번 더 정한다(근거 없으면 work 아님) */
+      const cls = classifyType({
+        segments: meta.segments, summary: meta.summary,
+        speakerNames: {}, rules: localSettings().typeRules || {}, llmType: data.type, title: meta.title,
+      });
+      if (TYPES[cls.type]) meta.type = cls.type;
     } catch (e) {
       console.warn("quick transcribe failed", e);
       toast("기기 전사 실패 → 맥 전사로 넘깁니다");
@@ -4655,11 +4892,15 @@ async function uploadTranscriptForExisting(rec, data, blob) {
   const root = await drive.ensureRoot();
   const parent = await drive.monthFolder();
   const base = rec.base || rec.id;
+  const cls = classifyType({
+    segments: data.segments || [], summary: data,
+    speakerNames: rec.speakerNames || {}, rules: localSettings().typeRules || {}, llmType: data.type, title: data.title || rec.title,
+  });
   const meta = {
     schema: "hemory.transcript.v1",
     id: base,
     title: data.title || rec.title,
-    type: TYPES[data.type] ? data.type : rec.type,
+    type: TYPES[cls.type] ? cls.type : "etc",
     started_at: rec.started_at,
     duration_sec: Math.round(data.segments?.length ? Math.max(...data.segments.map((s) => s.end || s.start)) : rec.duration_sec || 0),
     source: rec.source,
@@ -4781,7 +5022,7 @@ async function startAutoRecording(day) {
   S.auto.failAt = 0;
   S.auto.on = true;
   S.auto.startedAt = Date.now();
-  S.auto.type = getSchedule().type || "work";
+  S.auto.type = getSchedule().type || "daily";
   noteRecordingStart(new Date(S.auto.startedAt).toISOString());
   beginLocalSession({ title: `예약 녹음 ${fmtTime(new Date().toISOString())}`, type: S.auto.type });
   startSegTimer(S.auto.type, S.auto.startedAt);
@@ -4901,7 +5142,7 @@ async function stopAutoRecording({ reason = "end" } = {}) {
   clearInterval(S.auto.timer);
   S.auto.timer = null;
   stopSegTimer();
-  const type = S.auto.type || "work";
+  const type = S.auto.type || "daily";
   let out = null;
   try {
     // 진행 중인 30분 회전이 있으면 끝나기를 기다린다(그러지 않으면 새 recorder 가 고아로 남는다)
@@ -4981,7 +5222,7 @@ async function rescueRecording(reason = "hidden") {
     const wasAuto = S.auto.on;
     const wasFace = S.face.active || S.face.pending;
     const wasRes = S.res.on;
-    const kindType = wasAuto ? (S.auto.type || "work") : wasRes ? (S.res.type || "work") : (localSettings().lastType || "work");
+    const kindType = wasAuto ? (S.auto.type || "daily") : wasRes ? (S.res.type || "daily") : (localSettings().lastType || "daily");
     clearInterval(S.auto.timer);
     S.auto.timer = null;
     clearInterval(S.res.timer);
@@ -5013,7 +5254,7 @@ async function rescueRecording(reason = "hidden") {
     await saveRecordingFast({
       blob: out.blob, duration: out.duration, mime: out.mime, title,
       type: wasAuto ? S.auto.type : kindType, speechSec: out.speechSec, recTag: out.tag || null,
-      started_at: new Date(segStart).toISOString(),
+      started_at: new Date(segStart).toISOString(), loc: await segmentLocation(),
       segment: { index: segIndex, start: new Date(segStart).toISOString(), end: new Date(endAt).toISOString(), label },
     });
     endLocalSession();
@@ -5049,7 +5290,7 @@ function withUploadLock(fn) {
 }
 
 /* 기기 큐에 먼저 넣고, 이어서 드라이브 업로드를 시도한다(성공하면 큐에서 제거) */
-async function saveRecordingFast({ blob, duration, mime, title, type = "work", speechSec, started_at = null, segment = null, source = "web", nameTag = null, sid = null, recTag = null }) {
+async function saveRecordingFast({ blob, duration, mime, title, type = "daily", speechSec, started_at = null, segment = null, source = "web", nameTag = null, sid = null, recTag = null, loc = undefined }) {
   if (S.mode !== "live") throw new Error("데모에서는 저장되지 않습니다");
   const ext = extFor(mime || blob.type, "");
   /* v1.8 — 파일 이름의 스탬프는 '녹음 시작 시각'이다.
@@ -5068,18 +5309,20 @@ async function saveRecordingFast({ blob, duration, mime, title, type = "work", s
   const base = recordingBase({ startedAt: startedIso, type, tag });
   const fileName = `${base}.${ext}`;
   const mimeType = mimeFor(ext);
+  /* v2.0.0 — 이 녹음의 위치(best-effort). 복구본처럼 loc=null 을 명시하면 붙이지 않는다. */
+  const location = freshLocation(loc === undefined ? (S.seg.loc || S.geo.loc) : loc);
   let parent = null;
   try { parent = await drive.inbox(); } catch {}
   S.lastSave = { durable: false, base };
   // 1) 로컬 큐(IndexedDB)에 먼저 보관 — 화면이 가려져도 유실되지 않게.
   //    같은 트랜젝션에서 parts(임시 적립)도 지운다 — 이중으로 남기지 않기 위해서.
   try {
-    await store.commitPending({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment }, sessionId, { keepTag: S.recorder.state === "recording" ? S.recorder._recTag : 0 });
+    await store.commitPending({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment, loc: location }, sessionId, { keepTag: S.recorder.state === "recording" ? S.recorder._recTag : 0 });
     S.lastSave = { durable: true, base };     // 이 시점부터 오디오는 기기에 안전하다
   } catch (e) {
     console.warn("queue failed", e);
     try {
-      await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment });
+      await store.pendingPut({ id: fileName, blob, name: fileName, parent, mime: mimeType, at: Date.now(), title, type, duration, speechSec, started_at: startedIso, segment, loc: location });
       S.lastSave = { durable: true, base };
     } catch {}
   }
@@ -5092,7 +5335,10 @@ async function saveRecordingFast({ blob, duration, mime, title, type = "work", s
         const dup = await drive.findByName(fileName).catch(() => null);
         /* 이름이 같아도 크기가 다르면 다른 파일이다 — 있으면 올리지 않고, 크기가 어긋나면 올린다. */
         if (!dup || (dup.size && Number(dup.size) !== blob.size)) await drive.upload(blob, fileName, parent, { mimeType });
-        await store.pendingDel(fileName).catch(() => {});
+        /* 위치 sidecar(`<base>.loc.json`)도 같은 `_inbox` 에 올린다. 실패하면 큐에 남겨 다시 시도한다. */
+        let locOk = true;
+        if (location) locOk = await uploadLocationSidecar(base, parent, location);
+        if (locOk) await store.pendingDel(fileName).catch(() => {});
       });
     } catch (e) {
       refreshQueue({ force: true });
@@ -5169,7 +5415,10 @@ async function flushPending({ manual = false } = {}) {
           const found = await drive.findByName(cur.name).catch(() => null);
           const clean = found && (!found.size || Number(found.size) === cur.blob.size);
           if (!clean) await drive.upload(cur.blob, cur.name, parent, { mimeType: cur.mime });
-          await store.pendingDel(cur.id);
+          /* v2.0.0 — 위치 sidecar 도 함께 재전송(있는 항목만). 실패하면 큐에 남겨 다시 시도한다. */
+          let locOk = true;
+          if (cur.loc) locOk = await uploadLocationSidecar(String(cur.name).replace(/\.[a-z0-9]+$/i, ""), parent, cur.loc);
+          if (locOk) await store.pendingDel(cur.id);
           sent++;
         } catch {
           /* 실패는 절대 자동 폐기하지 않는다 — 횟수만 올려 두고 **다음 항목으로 계속**.
@@ -5242,7 +5491,7 @@ function groupTitle(g, meta) {
 }
 function groupType(g, meta) {
   const t = meta && meta.id === g.key ? meta.type : "";
-  return TYPES[t] ? t : "work";
+  return TYPES[t] ? t : "daily";
 }
 function groupPartsByRecorder(g) { return groupPartsByTag(g.parts || []); }
 
@@ -5275,7 +5524,7 @@ async function recoverPartGroup(g, meta) {
         blob, duration, mime: mime0, title: name, type,
         started_at: new Date(atMs).toISOString(),
         nameTag: recTagName(g.key, tag) || sidTag,
-        sid: "",
+        sid: "", loc: null,
         segment: many
           ? { index: i, start: new Date(atMs).toISOString(), end: new Date(atMs + (duration || 0) * 1000).toISOString(), label: segmentRangeLabel(atMs, atMs + (duration || 0) * 1000) }
           : null,

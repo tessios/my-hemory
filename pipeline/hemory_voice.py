@@ -746,6 +746,16 @@ def learn_from_assignments(be, cfg: dict, embedder: Embedder, vp: dict, limit: i
         seen_dt = _seen_at(data, vp, base)
         if up_dt and seen_dt and seen_dt >= up_dt:
             continue
+        # v2.0.0 — 화자 이름이 새로 확정된(성문 매칭 학습이 도는) 녹음은 유형(type)을 다시 평가한다.
+        #   사용자가 직접 고정한 type_locked 는 reclassify_record_dict 가 건드리지 않는다.
+        try:
+            import hemory_pipeline as _hp
+            new_type = _hp.reclassify_record_dict(data, cfg, apply=True)
+            if new_type:
+                be.write_json(folder, item.get("name") or f"{base}.json", data)
+                log(f"  · 유형 재분류: {base} → [{new_type}] (화자 이름 확정)")
+        except Exception as e:  # noqa: BLE001
+            log(f"  · 유형 재분류 건너뜀 {base}: {e}")
         def _mark_seen():
             # 학습 완료 표시는 기록 JSON 이 아니라 색인 파일에 남긴다 — 학습이 사용자 이름을
             # 옛 JSON 으로 되돌리는 경합을 없앤다(클로드 검토 O3/B10).
