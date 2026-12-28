@@ -569,6 +569,142 @@ class TestV198TranscriptionQuality(unittest.TestCase):
         segs = hp._filter_whisper_segments(raw, {"asr": {}}, regions=[(4.37, 6.15), (7.06, 9.96)])
         self.assertEqual([s["text"] for s in segs], ["여기가 매기티가 가장"])
 
+    def test_filter_missing_avg_logprob_keeps_speech_and_guards_hallucinations(self):
+        import hemory_pipeline as hp
+        nan = float("nan")
+        raw = [
+            # 2026-12-28 turbo s2 회귀: 첫 30초 창 세그먼트의 avg_logprob 이 NaN — 실제 말이면 살린다
+            {"start": 42.9, "end": 46.0, "text": "아침 회의 자료 준비했어", "avg_logprob": nan,
+             "no_speech_prob": 0.0, "compression_ratio": 1.49, "temperature": 0.0},
+            {"start": 46.0, "end": 49.0, "text": "점심 메뉴 정했어", "avg_logprob": None,
+             "no_speech_prob": 0.1, "compression_ratio": 1.2, "temperature": 0.0},
+            {"start": 49.0, "end": 52.0, "text": "카페 자리 잡았어", "avg_logprob": nan,
+             "compression_ratio": 1.1, "temperature": 0.0},          # no_speech_prob 없음 → 폴백 허용
+            # 아래는 신뢰값이 없으니 버린다 — 침묵·환각 가드 유지
+            {"start": 52.0, "end": 55.0, "text": "네 그렇군요", "avg_logprob": nan,
+             "no_speech_prob": 0.75, "compression_ratio": 1.0, "temperature": 0.0},   # no_speech 높음
+            {"start": 55.0, "end": 58.0, "text": "이는 어떻게 말하지?", "avg_logprob": nan,
+             "no_speech_prob": 0.1, "compression_ratio": 8.25, "temperature": 0.0},   # 반복 폭주(cr)
+            {"start": 58.0, "end": 61.0, "text": "다음 영상에서 만나요", "avg_logprob": nan,
+             "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},    # 침묵 환각 문구
+            {"start": 61.0, "end": 64.0, "text": "아이씨", "avg_logprob": nan,
+             "no_speech_prob": 0.1, "compression_ratio": 0.9, "temperature": 1.0},    # 고온 폴백
+            # 정상 avg_logprob 세그먼트는 종전대로 통과, lp_fallback 표시 없음
+            {"start": 64.0, "end": 67.0, "text": "정상 인식 문장", "avg_logprob": -0.5,
+             "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0},
+        ]
+        segs = hp._filter_whisper_segments(raw, {"asr": {}}, language="ko")
+        self.assertEqual([s["text"] for s in segs],
+                         ["아침 회의 자료 준비했어", "점심 메뉴 정했어", "카페 자리 잡았어", "정상 인식 문장"])
+        self.assertEqual([bool(s.get("lp_fallback")) for s in segs], [True, True, True, False])
+
+    def test_transcribe_mlx_nan_logprob_fallback_is_noted_in_engine(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 10, dtype="float32")
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                return {"language": "ko", "segments": [
+                    {"start": 0.0, "end": 2.5, "text": "실제 대화 내용입니다", "avg_logprob": float("nan"),
+                     "no_speech_prob": 0.0, "compression_ratio": 1.49, "temperature": 0.0},
+                ]}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": int(3.0 * sampling_rate), "end": int(5.0 * sampling_rate)}]
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True, "short_route_sec": 0.0}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertEqual([s["text"] for s in res["segments"]], ["실제 대화 내용입니다"])
+            self.assertEqual(res["engine"].get("logprob_fallback_segments"), 1)
+            self.assertAlmostEqual(res["engine"]["coverage"], 1.0, places=2)
+            self.assertNotIn("retried", res["engine"])
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_transcribe_mlx_retries_on_coverage_064(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 20, dtype="float32")
+        state = {"calls": []}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                state["calls"].append(kw.get("no_speech_threshold"))
+                if len(state["calls"]) == 1:
+                    # 이어붙인 말 구간 9.5초 중 6.08초만 통과 = 커버리지 0.64 (종전 0.5 임계값이면 재시도 없음)
+                    return {"language": "ko", "segments": [
+                        {"start": 0.0, "end": 6.08, "text": "앞부분만 통과한 전사", "avg_logprob": -0.5,
+                         "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0}]}
+                return {"language": "ko", "segments": [
+                    {"start": 0.0, "end": 5.0, "text": "재전사 앞부분", "avg_logprob": -0.5,
+                     "no_speech_prob": 0.2, "compression_ratio": 1.0, "temperature": 0.0},
+                    {"start": 5.0, "end": 9.5, "text": "재전사 뒷부분", "avg_logprob": -0.5,
+                     "no_speech_prob": 0.2, "compression_ratio": 1.0, "temperature": 0.0}]}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": int(1.0 * sampling_rate), "end": int(10.0 * sampling_rate)}]
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True, "short_route_sec": 0.0}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertEqual(len(state["calls"]), 2, "커버리지 0.64 < 0.75 → 재전사")
+            self.assertIsNone(state["calls"][1], "재전사는 침묵 스킵을 끈다")
+            self.assertTrue(res["engine"].get("retried"))
+            self.assertEqual([s["text"] for s in res["segments"]], ["재전사 앞부분", "재전사 뒷부분"])
+            self.assertAlmostEqual(res["engine"]["coverage"], 1.0, places=2)
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
+    def test_transcribe_mlx_no_retry_on_coverage_090(self):
+        import numpy as np
+        from unittest import mock
+        import hemory_pipeline as hp
+        sr = 16000
+        audio = np.zeros(sr * 20, dtype="float32")
+        state = {"calls": []}
+
+        class FakeMod:
+            def transcribe(self, a, **kw):
+                state["calls"].append(kw.get("no_speech_threshold"))
+                # 이어붙인 말 구간 9.5초 중 8.55초 통과 = 커버리지 0.90 → 재시도하지 않는다
+                return {"language": "ko", "segments": [
+                    {"start": 0.0, "end": 8.55, "text": "거의 다 통과한 전사", "avg_logprob": -0.5,
+                     "no_speech_prob": 0.1, "compression_ratio": 1.0, "temperature": 0.0}]}
+
+        def fake_ts(a, vo, sampling_rate=16000):
+            return [{"start": int(1.0 * sampling_rate), "end": int(10.0 * sampling_rate)}]
+
+        old = dict(hp._MLX)
+        try:
+            hp._MLX.update({"checked": True, "ok": True, "module": FakeMod(), "failed": False, "fails": 0, "err": ""})
+            cfg = hp.deep_merge(hp.DEFAULTS, {"asr": {"vad": {"enabled": True, "short_route_sec": 0.0}}})
+            with mock.patch("faster_whisper.decode_audio", return_value=audio), \
+                 mock.patch("faster_whisper.vad.get_speech_timestamps", side_effect=fake_ts):
+                res = hp.transcribe_mlx(b"fake", cfg, "x.m4a")
+            self.assertEqual(len(state["calls"]), 1, "커버리지 0.90 ≥ 0.75 → 재전사 안 함")
+            self.assertNotIn("retried", res["engine"])
+            self.assertAlmostEqual(res["engine"]["coverage"], 0.9, places=2)
+            self.assertEqual([s["text"] for s in res["segments"]], ["거의 다 통과한 전사"])
+        finally:
+            hp._MLX.clear()
+            hp._MLX.update(old)
+
     def test_transcribe_mlx_vad_slice_maps_time_and_filters(self):
         import numpy as np
         from unittest import mock

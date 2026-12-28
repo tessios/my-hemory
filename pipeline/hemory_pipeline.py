@@ -1542,6 +1542,8 @@ _KO_HALLUCINATION_RE = re.compile(
     r"자막\s*(?:제공|제작|by|:)|(?:MBC|KBS|SBS)\s*뉴스\s*\S*\s*입니다|"
     r"채널에\s*오신\s*것을\s*환영|영상\s*편집\s*및\s*제작)")
 _REPEAT_STRIP_RE = re.compile(r"[\s.,!?…~'\"“”‘’()\[\]{}·\-]+")
+# 말 구간을 이어붙인 오디오에서 품질 필터를 통과한 커버리지가 이보다 낮으면 침묵 스킵을 끄고 1회 재전사한다.
+_MIN_FILTERED_COVERAGE = 0.75
 
 
 def _silero_speech_regions(audio, vad_cfg: dict, sr: int = 16000):
@@ -1652,6 +1654,7 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
     amb_lp = _to_float(a.get("ambiguous_avg_logprob"), -1.3)
     amb_nsp = _to_float(a.get("ambiguous_no_speech"), 0.3)
     max_cr = _to_float(a.get("max_compression_ratio"), 5.0)
+    nan_max_nsp = _to_float(a.get("nan_max_no_speech"), 0.6)   # avg_logprob 없음 폴백 허용 no_speech_prob 상한
     ko = (language or "").startswith("ko")
     out = []
     prev_norm, repeat = None, 0
@@ -1662,17 +1665,32 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
         if ko and _FOREIGN_SCRIPT_RE.search(text) and not _HANGUL_RE.search(text):
             continue
         alp = _to_float(s.get("avg_logprob"))
-        if alp is None:                     # NaN(mlx 가 신뢰값을 못 낸 경우) → 버림
-            continue
         cr = _to_float(s.get("compression_ratio"))
         nsp = _to_float(s.get("no_speech_prob"))
         temp = _to_float(s.get("temperature"))
         if cr is not None and cr > max_cr:
             continue
-        if alp < min_lp:
-            continue
-        if alp < amb_lp and nsp is not None and nsp >= amb_nsp:
-            continue
+        lp_fallback = False
+        if alp is None:                     # NaN/None — mlx 가 신뢰값을 못 낸 세그먼트
+            # 신뢰값이 없다고 실제 말을 통째로 버리지 않는다(2026-12-28: 앞부분 14세그가 전부 NaN → 통째 누락 사례).
+            # no_speech_prob 이 낮거나(=없음 포함) 고온 폴백·환각 문구가 아닐 때만 폴백 통과로 표시해 살린다.
+            if nsp is not None and nsp >= nan_max_nsp:
+                continue
+            if temp is not None and temp >= 0.8:
+                continue
+            if ko and _KO_HALLUCINATION_RE.search(text):
+                continue
+            lp_fallback = True
+        else:
+            if alp < min_lp:
+                continue
+            if alp < amb_lp and nsp is not None and nsp >= amb_nsp:
+                continue
+            if temp is not None and temp >= 0.8 and alp < -1.0:
+                continue                    # 고온 샘플링 폴백의 저신뢰 세그먼트
+            weak = (nsp is not None and nsp >= 0.5) or alp < -0.8 or (temp is not None and temp > 0.0)
+            if weak and ko and _KO_HALLUCINATION_RE.search(text):
+                continue
         st = float(s.get("start") or 0.0)
         en = float(s.get("end") if s.get("end") is not None else st)
         if en < st:
@@ -1681,11 +1699,6 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
             dur = max(0.001, en - st)
             if _overlap_sec(st, en, regions) < min(0.10, dur * 0.25):
                 continue
-        if temp is not None and temp >= 0.8 and alp < -1.0:
-            continue                        # 고온 샘플링 폴백의 저신뢰 세그먼트
-        weak = (nsp is not None and nsp >= 0.5) or alp < -0.8 or (temp is not None and temp > 0.0)
-        if weak and ko and _KO_HALLUCINATION_RE.search(text):
-            continue
         norm = _REPEAT_STRIP_RE.sub("", text)
         if norm and norm == prev_norm:
             repeat += 1
@@ -1693,7 +1706,10 @@ def _filter_whisper_segments(raw: list[dict], cfg: dict, language: str = "ko", r
             prev_norm, repeat = norm, 1
         if repeat >= 3:                     # 같은 문장이 3번째부터 반복되면 루프로 본다
             continue
-        out.append({"i": len(out), "start": round(st, 2), "end": round(en, 2), "speaker": "", "text": text})
+        seg = {"i": len(out), "start": round(st, 2), "end": round(en, 2), "speaker": "", "text": text}
+        if lp_fallback:
+            seg["lp_fallback"] = True       # avg_logprob 없음 폴백 통과 표시(기록 engine 메타로 집계)
+        out.append(seg)
     return out
 
 
@@ -1844,9 +1860,9 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             segs_cat, cov, cov0 = None, 1.0, 1.0
         retried = False
         # 말 구간을 이어붙인 오디오에서 Whisper 의 침묵 스킵(no_speech_prob>0.6 & 낮은 logprob)이
-        # 30초 창을 통째로 날려 '필터를 통과한' 말 구간 커버리지가 절반 미만이면, 스킵을 끄고
-        # 한 번 더 전사해 필터 통과 커버리지가 더 큰 쪽을 쓴다.
-        if mapping is not None and cov < 0.5 and total_cat >= 8.0 and kw.get("no_speech_threshold") is not None:
+        # 30초 창을 통째로 날려 '필터를 통과한' 말 구간 커버리지가 0.75 미만이면, 스킵을 끄고
+        # 한 번 더 전사해 필터 통과 커버리지가 더 큰 쪽을 쓴다(재시도는 1회로 제한).
+        if mapping is not None and cov < _MIN_FILTERED_COVERAGE and total_cat >= 8.0 and kw.get("no_speech_threshold") is not None:
             try:
                 kw2 = dict(kw)
                 kw2["no_speech_threshold"] = None
@@ -1866,8 +1882,10 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             segs = [x for x in segs if x["end"] > x["start"]]          # 길이 0 세그먼트 제거
             for i, x in enumerate(segs):
                 x["i"] = i
+            lp_fb = sum(1 for x in (segs_cat or []) if x.get("lp_fallback"))
         else:
             segs = _filter_whisper_segments(raw, cfg, language=language, regions=regions)
+            lp_fb = sum(1 for x in segs if x.get("lp_fallback"))
         eng = {"asr": f"mlx-whisper/{repo}", "device": "mps", "vad": vad_mode}
         if speech_sec is not None:
             eng["speech_sec"] = round(speech_sec, 2)
@@ -1875,6 +1893,9 @@ def transcribe_mlx(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
             eng["coverage"] = round(cov, 2)
             if retried:
                 eng["retried"] = True
+        if lp_fb:
+            eng["logprob_fallback_segments"] = lp_fb
+            log(f"  ! avg_logprob 없음(NaN/None) {lp_fb}개 세그먼트 — no_speech_prob 낮아 폴백 통과")
         return {"segments": segs, "language": res.get("language") or language, "engine": eng}
     finally:
         if tmp is not None:
@@ -1946,9 +1967,14 @@ def _transcribe_faster(path_or_bytes, cfg: dict, name: str = "audio", strict_noi
                         "temperature": getattr(s, "temperature", None)})
         segs = _filter_whisper_segments(raw, fcfg, language=a.get("language") or "ko")
         eff = _WHISPER.get("effective") or {"device": a["whisper_device"], "compute_type": a["whisper_compute"]}
+        eng = {"asr": f"faster-whisper/{a['whisper_model']}", "device": eff.get("device", a["whisper_device"]),
+               "compute_type": eff.get("compute_type", a["whisper_compute"]), "vad": vad_on}
+        lp_fb = sum(1 for x in segs if x.get("lp_fallback"))
+        if lp_fb:
+            eng["logprob_fallback_segments"] = lp_fb
+            log(f"  ! avg_logprob 없음(NaN/None) {lp_fb}개 세그먼트 — no_speech_prob 낮아 폴백 통과")
         return {"segments": segs, "language": getattr(info, "language", None) or a.get("language") or "ko",
-                "engine": {"asr": f"faster-whisper/{a['whisper_model']}", "device": eff.get("device", a["whisper_device"]),
-                           "compute_type": eff.get("compute_type", a["whisper_compute"]), "vad": vad_on}}
+                "engine": eng}
     finally:
         if tmp is not None:
             tmp.close()
