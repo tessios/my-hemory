@@ -1,0 +1,10 @@
+[package]
+name = "tinyasr_cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tinyasr = { path = "../repo" }
+
+[profile.release]
+opt-level = 3

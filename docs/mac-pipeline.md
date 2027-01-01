@@ -355,3 +355,19 @@ python3 pipeline/test_voice.py                  # 단위 테스트 37건
   .venv/bin/python reclassify_dry_run.py --config ~/.config/hemory/config.json          # 읽기 전용(수정 없음)
   .venv/bin/python reclassify_dry_run.py --config ~/.config/hemory/config.json --apply  # 반영(type_locked 보호)
   ```
+
+## TinyASR 초안 전사 — `--fast-draft` (2027-01-01, 비파괴 선택 옵션)
+
+기본 전사 경로(`mlx-whisper medium` → `faster-whisper` 폴백)는 **그대로** 두고, 오디오 파일·폴더의 **초안**만 몇 초 만에 뽑는 선택 옵션입니다. 드라이브·inbox·전사 JSON 은 건드리지 않습니다.
+
+```sh
+cd ~/hemory-pipeline
+.venv/bin/python hemory_pipeline.py --fast-draft ~/.config/hemory/tmp/20261215-1059_work_xxx.m4a
+.venv/bin/python hemory_pipeline.py --fast-draft ~/some/folder --out /tmp/drafts
+.venv/bin/python hemory_pipeline.py --fast-draft a.m4a --hot SMR --hot API --hot WPS --hot-score 3.0
+```
+
+- 자산(바이너리·모델)은 `~/hemory-pipeline/tinyasr/` 에 둡니다 — 만드는 법은 [pipeline/tinyasr/README.md](../pipeline/tinyasr/README.md). 경로는 `~/.config/hemory/config.json` 의 `tinyasr` 블록으로 바꿀 수 있습니다.
+- 파일 모드 beam=4 + `tinypar` 문단 분리, 16 kHz 모노 WAV 로 풀어서 투입(`faster_whisper.decode_audio`).
+- **핫워드 가드**: `--hot-score` 는 **3.0 이 상한**입니다(초과하면 3.0 으로 자르고 로그). 실측 6.0 이상은 출력 붕괴(`ut ut ut…`).
+- **한계**: 2027-01-01 실녹음 s1~s3 재검증에서 조용한 다화자 녹음은 발화 누락이 큽니다(s1 41%·s2 87%, 회의 s3 26%). 초안 참고용이며 최종 전사는 기본 경로가 합니다.

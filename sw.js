@@ -1,4 +1,7 @@
 /* Hemory 개인용 서비스 워커 — 앱 껍데기만 캐시. 드라이브/제미나이 응답은 절대 캐시하지 않는다.
+   v2.1.0: 즉시 미리보기(로컬 0원 · 베타) — 녹음 상세의 버튼을 누를 때만 같은 출처의 TinyASR WASM +
+           한국어 모델 gz 3종(38.55 MiB)을 내려받아 별도 캐시(hemory-tinyasr-v1)에 둔다. 앱 셸 캐시와 분리되어
+           앱 업데이트(VERSION 변경·activate 정리)에서도 살아남고, 이 워커의 fetch 도 모델·wasm 경로는 건드리지 않는다.
    v2.0.0: 녹음 위치(geolocation → `_inbox` `.loc.json` sidecar → 카드·상세 📍 배지·지도 링크) +
            화자·주제별 메인 유형(type) 자동 분류(가족(family) 유형 추가, work 기본 탈피, 상세 시트 수동 유형 칩·type_locked).
    v1.9.9: 마이크 '소리가 들어오지 않습니다' 오탐 토스트 수정(디지털 무음 8초+말소리 미관측일 때만) +
@@ -29,7 +32,7 @@
    v1.4.1: 뒤집어 녹음 마이크 연결 유지(스트림 재사용·keepMic) — 엎을 때마다 재세팅하지 않는다.
    v1.4.0: 30분 세그먼트·선택 삭제·Blob 재생·무음 감지(js/pure.js 추가).
    v1.3.2: 네트워크 우선으로 바꿔 새 버전이 다음 실행에 바로 반영되게 했다. */
-const VERSION = "hemory-v2.0.0";
+const VERSION = "hemory-v2.1.0";
 const SHELL = [
   "./",
   "./index.html",
@@ -47,6 +50,8 @@ const SHELL = [
   "./js/flow.js",
   "./js/pure.js",
   "./js/util.js",
+  "./js/tinyasr.js",
+  "./js/tinyasr-worker.js",
   "./icons/icon-180.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
@@ -65,7 +70,10 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    caches.keys().then((keys) => Promise.all(keys
+      // v2.1.0: 즉시 미리보기 모델 캐시(hemory-tinyasr-*)는 앱 업데이트로 지우지 않는다(38.55 MiB 재다운로드 방지)
+      .filter((k) => k !== VERSION && !k.startsWith("hemory-tinyasr-"))
+      .map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -81,6 +89,10 @@ self.addEventListener("fetch", (e) => {
       url.hostname.includes("generativelanguage.googleapis.com")) return;
 
   if (url.origin !== location.origin) return;
+
+  // v2.1.0: 즉시 미리보기 자산(WASM·모델 gz)은 서비스 워커를 거치지 않는다 — tinyasr.js 가 직접 받아
+  //         자기 CacheStorage(hemory-tinyasr-v1)에 넣고 그 캐시에서 읽는다(앱 셸 캐시와 중복 저장 금지).
+  if (url.pathname.includes("/models/tinyasr/") || url.pathname.includes("/wasm/")) return;
 
   // 버전 확인 파일은 항상 네트워크에서 새로 받는다(캐시에 남으면 업데이트 판정이 틀어진다)
   if (url.pathname.endsWith("/version.json")) {

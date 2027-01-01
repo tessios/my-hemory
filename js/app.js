@@ -1,9 +1,10 @@
 /* Hemory 개인용 — 앱 셸, 화면, 동기화, 재생 */
-import { CONFIG, TYPES } from "./config.js";
+import { CONFIG, TYPES, TINYASR } from "./config.js";
 import { drive, AuthError } from "./drive.js";
 import { store } from "./store.js";
 import { buildIndex, search as doSearch, evidence, keywords, highlight } from "./search.js";
 import { ask as askGemini, transcribe as geminiTranscribe, hasGemini } from "./qa.js";
+import { tinyPreview, tinyModelStatus, tinyClearModelCache, tinySupported, tinyReset, fmtMiB } from "./tinyasr.js";
 import { Recorder, pickAudioFile, extFor, mimeFor, probeDuration, prewarmMic, unlockAudio, rebuildAudioContext, acquireMic, releaseMic, reopenMic, micStatus, micStream, onMicChange, markBackgrounded, resumeMicAfterBackground, micPermissionState, micEverAllowed, micMeterRead, micHeld, audioContextIfAny } from "./record.js";
 import { FlipWatcher } from "./flip.js";
 import { flipBootPlan, resumePlan, RESUME_GAP_MS } from "./flow.js";
@@ -1531,7 +1532,8 @@ async function hardReloadVersion(latest) {
   try {
     if (window.caches) {
       const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+      // v2.1.0: 즉시 미리보기 모델 캐시(hemory-tinyasr-*)는 앱 업데이트에서도 보존(재다운로드 방지)
+      await Promise.all(keys.filter((k) => !k.startsWith("hemory-tinyasr-")).map((k) => caches.delete(k).catch(() => {})));
     }
   } catch {}
   try {
@@ -2880,6 +2882,21 @@ function openDetail(rec, opts = {}) {
       ${hasGemini() ? `<button class="btn btn-line btn-block" id="btn-quick-transcribe" style="margin-top:14px">지금 이 기기에서 전사하기</button>` : ""}`);
   }
 
+  /* v2.1.0 — 즉시 미리보기(로컬 0원 · 베타): 설정에서 켰을 때만 상세 화면에 버튼이 보인다(기본 꺼짐=옵트인).
+     모델은 버튼을 눌렀을 때만 on-demand 로 내려받고, 초안은 저장하지 않는다(비파괴). */
+  if (localSettings().tinyPreview === true) {
+    const canTiny = S.mode === "live" && !!rec.audioId;
+    bodyHTML += sec("즉시 미리보기", `
+      <p class="note" style="margin:0 0 8px">이 기기(WebAssembly)에서 곧바로 <b>초안</b>을 뽑습니다. 처음 한 번만 ${fmtMiB(TINYASR.totalBytes)} 모델을 내려받아 기기에 캐시하고, 소리는 어디로도 보내지 않습니다. 초안은 저장되지 않습니다 — 최종 전사·요약은 맥이 합니다.</p>
+      <button class="btn btn-line btn-block" id="btn-tiny-preview" ${canTiny ? "" : "disabled"}>이 녹음을 기기에서 미리 전사</button>
+      ${canTiny ? "" : '<p class="note" style="margin:8px 0 0">이 기록에는 오디오가 없어 미리 전사할 수 없습니다(데모).</p>'}
+      <div id="tiny-state" class="note" hidden style="margin-top:8px"></div>
+      <div id="tiny-out" hidden style="margin-top:10px">
+        <div class="note" id="tiny-meta" style="margin-bottom:6px"></div>
+        <div id="tiny-text" style="white-space:pre-wrap;font-size:14.5px;line-height:1.65"></div>
+      </div>`);
+  }
+
   if (sum.one_line) bodyHTML += sec("요약", `<p class="oneline">${esc(spkText(rec, sum.one_line))}</p>`);
   if (sum.agenda?.length) bodyHTML += sec("안건", bullets(sum.agenda.map((x) => spkText(rec, x))));
   if (sum.decisions?.length) bodyHTML += sec("결정", bullets(sum.decisions.map((x) => spkText(rec, x))));
@@ -3015,7 +3032,38 @@ function openDetail(rec, opts = {}) {
     });
   }
 
+  if ($("#btn-tiny-preview", sheet)) wireTinyPreview(sheet, rec);
+
   setupPlayer(rec, opts);
+}
+
+/* v2.1.0 — 즉시 미리보기(로컬 0원 · 베타) 버튼 처리.
+   드라이브에서 오디오를 이 기기로 받아(fetchAudioBlob) WASM(TinyASR 단일 스레드)으로 초안만 뽑는다.
+   드라이브 업로드·전사 JSON 덮어쓰기 없음 — 미리보기 텍스트는 시트 안에만 보이고 저장하지 않는다. */
+function wireTinyPreview(sheet, rec) {
+  const btn = $("#btn-tiny-preview", sheet);
+  const stateEl = $("#tiny-state", sheet), outEl = $("#tiny-out", sheet), metaEl = $("#tiny-meta", sheet), textEl = $("#tiny-text", sheet);
+  const setState = (msg) => { if (!stateEl) return; stateEl.hidden = !msg; stateEl.textContent = msg || ""; };
+  btn?.addEventListener("click", async () => {
+    if (btn.dataset.busy === "1") return;
+    if (S.mode !== "live" || !rec.audioId) { toast("이 기록에는 오디오가 없습니다"); return; }
+    btn.dataset.busy = "1"; btn.disabled = true; btn.textContent = "미리 전사 중…";
+    outEl.hidden = true; setState("준비 중…");
+    try {
+      const blob = await fetchAudioBlob(rec.audioId);
+      const r = await tinyPreview(blob, {
+        onStatus: (s) => setState(s),
+        onProgress: (a, b) => { if (b > 1) setState(`${Math.round((a / b) * 100)}% (${fmtMiB(a)} / ${fmtMiB(b)})`); },
+      });
+      metaEl.textContent = `초안 · 오디오 ${Math.round(r.meta.audioSec)}초${r.meta.truncated ? ` 중 앞 ${Math.round(r.meta.usedSec)}초만` : ""} · ${r.meta.sec}초 걸림${r.meta.speedup ? ` (${r.meta.speedup}×)` : ""} · 문장 ${r.meta.sentences} · 글자 ${r.meta.chars} · beam ${r.meta.beam}+문단 · 기기 안에서만 처리 · 저장 안 됨`;
+      textEl.textContent = r.text || "(인식된 말이 없습니다)";
+      outEl.hidden = false; setState("");
+      if (!r.text) toast("초안에 인식된 말이 없습니다");
+    } catch (e) {
+      console.warn("tiny preview failed", e);
+      setState("미리보기 실패: " + (e.message || "오류"));
+    } finally { btn.disabled = false; btn.dataset.busy = ""; btn.textContent = "다시 미리 전사"; }
+  });
 }
 
 /* ── 화자 이름 지정 (v1.8) ─────────────────────────────────
@@ -4150,6 +4198,18 @@ async function renderSettings() {
     <button class="btn btn-line btn-block" id="s-key-save">키 저장</button>
   </div>
 
+  <div class="sgroup" id="sgroup-tiny">
+    <h2>즉시 미리보기 (로컬 0원 · 베타)</h2>
+    <div class="srow"><span class="k">로컬 미리보기 사용</span>
+      <button class="sw" id="s-tiny-on" role="switch" aria-checked="${localSettings().tinyPreview === true ? "true" : "false"}" aria-label="즉시 미리보기"><i></i></button></div>
+    <p class="note">켜면 녹음 상세 화면에 <b>이 녹음을 기기에서 미리 전사</b> 버튼이 생깁니다. 작은 한국어 모델(TinyASR, ${fmtMiB(TINYASR.totalBytes)})을 이 기기(WebAssembly)에서 돌려 <b>초안</b>을 바로 보여 줍니다. 모델은 버튼을 처음 누를 때 한 번만 내려받아 기기에 캐시하고, <b>녹음 소리는 어디로도 보내지 않습니다</b>. 기본은 꺼짐(옵트인)입니다.</p>
+    <div class="srow"><span class="k">모델 캐시</span><span class="v" id="s-tiny-cache">확인 중…</span></div>
+    <button class="btn btn-ghost btn-block" id="s-tiny-clear">모델 캐시 지우기</button>
+    <a class="btn btn-ghost btn-block" href="demo/tinyasr-lab.html" target="_blank" rel="noopener">오디오 파일로 미리보기 시험해 보기</a>
+    <p class="note">초안은 저장되지 않으며 맥이 전사한 정식 기록을 대신하지 않습니다. 조용한 다화자 녹음에서는 말을 빠뜨릴 수 있습니다(2027-01-01 실측: 조용한 대화 41~87% 누락, 맑은 회의 26%).<br>
+    엔진 <b>TinyASR</b> — ${esc(TINYASR.license)} · <a href="${esc(TINYASR.source)}" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:underline;text-underline-offset:3px">dkaraush/tinyasr</a> · 고지 전문 <a href="wasm/LICENSE-tinyasr.txt" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:underline;text-underline-offset:3px">LICENSE</a></p>
+  </div>
+
   <div class="sgroup" id="sgroup-voice">
     <h2>목소리 색인</h2>
     <div class="srow"><span class="k">자동 호명 준비</span><span class="v" id="s-voice-sum">${voiceStatusSummaryHtml(voiceStatusView(S.voice.status))}</span></div>
@@ -4284,6 +4344,27 @@ async function renderSettings() {
   $("#s-demo-exit")?.addEventListener("click", () => { S.mode = null; S.records = []; location.reload(); });
   $("#s-guide")?.addEventListener("click", openShortcutGuide);
   bindVoiceNeedButtons(body);
+
+  /* v2.1.0 — 즉시 미리보기(로컬 0원 · 베타): 옵트인 토글 + 모델 캐시 현황/비우기 */
+  $("#s-tiny-on")?.addEventListener("click", () => {
+    const next = !(localSettings().tinyPreview === true);
+    saveSettings({ tinyPreview: next });
+    renderSettings();
+    toast(next ? "즉시 미리보기를 켰습니다 · 처음 전사 때 모델을 한 번만 받습니다" : "즉시 미리보기를 껐습니다", 3000);
+  });
+  $("#s-tiny-clear")?.addEventListener("click", async () => {
+    const had = await tinyModelStatus();
+    const ok = had.cached > 0 ? await tinyClearModelCache() : false;
+    tinyReset();
+    renderSettings();
+    toast(ok ? "모델 캐시를 지웠습니다" : "지울 모델 캐시가 없습니다");
+  });
+  tinyModelStatus().then((st) => {
+    const el = $("#s-tiny-cache"); if (!el) return;
+    el.textContent = !st.supported ? "이 브라우저는 지원 안 함"
+      : st.cached ? `${st.cached}/3 · ${fmtMiB(st.bytes)} 캐시됨${st.ready ? "" : " (일부)"}`
+      : "없음 · 처음 전사 때 한 번만 내려받아 캐시";
+  }).catch(() => {});
 
   /* 녹음 위치 토글(v2.0.0) */
   $("#s-loc-on")?.addEventListener("click", () => {

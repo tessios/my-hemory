@@ -21,6 +21,7 @@ Hemory 개인용 — 맥 전사·요약 파이프라인
   python3 hemory_pipeline.py --once --backend local --root ~/Hemory-개인녹음
   python3 hemory_pipeline.py --watch                # 상주 감시(기본 15초 폴링, 모델 1회 로드)
   python3 hemory_pipeline.py --resummarize --since 2026-11-26   # 제목·요약이 빈 기록 다시 요약
+  python3 hemory_pipeline.py --fast-draft ~/Downloads/a.m4a     # TinyASR 초안만 빠르게(비파괴, 선택) — 기본 전사 경로 무변경
 
 설정 파일: ~/.config/hemory/config.json (없으면 pipeline/hemory_config.example.json 참고)
 """
@@ -2015,6 +2016,221 @@ def transcribe_whisper(path_or_bytes, cfg: dict, name: str = "audio") -> dict:
     return _transcribe_faster(path_or_bytes, cfg, name)
 
 
+# ── TinyASR 초안 전사 (--fast-draft, 2027-01-01) ──────────────────────────────
+# 비파괴 선택 옵션. 기존 주 전사 경로(mlx-whisper medium → faster-whisper 폴백)와
+# 드라이브·inbox·전사 JSON 은 절대 건드리지 않고, --fast-draft 로 지정한 파일/폴더의
+# '초안'만 TinyASR(한국어 36MB, Apache-2.0, dkaraush/tinyasr) 파일 모드 beam=4 + tinypar 로
+# 몇 초 만에 뽑는다. 2027-01-01 실녹음 s1~s3 재검증: s1·s2 같은 조용한 다화자 녹음에서
+# beam=4 파일 모드가 발화를 대량 누락하므로(누락률 66%·86%) 이 초안은 참고용이다.
+TINYASR_HOT_SCORE_MAX = 3.0        # 안전 상한: 6.0 이상에서 출력 붕괴('ut ut ut…' 반복) — 실측
+TINYASR_BEAM = 4
+TINYASR_THREADS = 4
+TINYASR_DRAFT_TIMEOUT_SEC = 3600
+
+
+def tinyasr_defaults() -> dict:
+    base = HOME / "hemory-pipeline" / "tinyasr"
+    return {
+        "bin": str(base / "tinyasr_cli"),
+        "asr": str(base / "models" / "ko.tzf"),
+        "vad": str(base / "models" / "silero_vad.onnx"),
+        "para": str(base / "models" / "tinypar.tpar"),
+        "lang": "ko",
+        "beam": TINYASR_BEAM,
+        "threads": TINYASR_THREADS,
+        "hot_score": 1.5,
+    }
+
+
+def tinyasr_settings(cfg: dict) -> dict:
+    d = tinyasr_defaults()
+    t = (cfg or {}).get("tinyasr") or {}
+    for k in ("bin", "asr", "vad", "para", "lang", "beam", "threads", "hot_score"):
+        if t.get(k) not in (None, ""):
+            d[k] = t[k]
+    for k in ("bin", "asr", "vad", "para"):
+        if d.get(k):
+            d[k] = str(Path(str(d[k])).expanduser())
+    return d
+
+
+def clamp_hot_score(score) -> tuple[float, bool]:
+    """핫워드 score 안전 상한 가드 — 0~3.0 밖은 자른다(6.0 이상은 모델 출력이 붕괴)."""
+    try:
+        v = float(score)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v != v:  # NaN
+        v = 0.0
+    if v < 0:
+        v = 0.0
+    if v > TINYASR_HOT_SCORE_MAX:
+        return TINYASR_HOT_SCORE_MAX, True
+    return v, False
+
+
+def tinyasr_check_assets(ts: dict) -> None:
+    missing = [f"{k}={ts.get(k)}" for k in ("bin", "asr", "vad") if not (ts.get(k) and Path(ts[k]).exists())]
+    if missing:
+        raise FileNotFoundError("TinyASR 자산이 없습니다: " + ", ".join(missing))
+
+
+def tinyasr_words_to_text(words: list[dict]) -> tuple[str, list[dict]]:
+    """tinyasr 낱자 토큰(join=앞 토큰과 붙임) → 문단 텍스트 + 문장 세그먼트."""
+    paras: list[str] = []
+    cur = ""
+    segs: list[dict] = []
+    seg_txt = ""
+    seg_start = seg_end = None
+    for w in words or []:
+        t = str(w.get("text") or "").replace("\u2581", " ")
+        if t.strip() in ("\n", "\n\n", "\\n", "\\n\\n"):
+            if cur.strip():
+                paras.append(cur.strip())
+            cur = ""
+            if seg_txt.strip():
+                segs.append({"i": len(segs), "start": round(float(seg_start), 2), "end": round(float(seg_end), 2),
+                             "speaker": "", "text": seg_txt.strip()})
+            seg_txt = ""; seg_start = seg_end = None
+            continue
+        if cur and not w.get("join"):
+            cur += " "
+        cur += t
+        if seg_txt and not w.get("join"):
+            seg_txt += " "
+        seg_txt += t
+        try:
+            st = float(w.get("start")); en = float(w.get("end"))
+            seg_start = st if seg_start is None else min(seg_start, st)
+            seg_end = en if seg_end is None else max(seg_end, en)
+        except (TypeError, ValueError):
+            pass
+        if seg_txt.rstrip().endswith((".", "?", "!")):
+            segs.append({"i": len(segs), "start": round(float(seg_start or 0.0), 2), "end": round(float(seg_end or 0.0), 2),
+                         "speaker": "", "text": seg_txt.strip()})
+            seg_txt = ""; seg_start = seg_end = None
+    if cur.strip():
+        paras.append(cur.strip())
+    if seg_txt.strip():
+        segs.append({"i": len(segs), "start": round(float(seg_start or 0.0), 2), "end": round(float(seg_end or 0.0), 2),
+                     "speaker": "", "text": seg_txt.strip()})
+    return "\n\n".join(paras), segs
+
+
+def transcribe_tinyasr_draft(path_or_bytes, cfg: dict, name: str = "audio",
+                             hot: list[str] | None = None, hot_score: float | None = None) -> dict:
+    """TinyASR 파일 모드(beam=4 + tinypar)로 초안을 뽑는다. 반환: {ok, text, segments, stats, hot_score, hot_clamped}."""
+    import wave
+    _patch_pyav_compat()
+    ts = tinyasr_settings(cfg)
+    tinyasr_check_assets(ts)
+    score = ts.get("hot_score", 1.5) if hot_score is None else hot_score
+    score, clamped = clamp_hot_score(score)
+    if clamped:
+        log(f"  · 핫워드 score {hot_score} → 안전 상한 {TINYASR_HOT_SCORE_MAX} 로 제한")
+    from faster_whisper import decode_audio  # PyAV 로 16kHz mono float32 로 푼다
+    tmpdir = tempfile.mkdtemp(prefix="hemory-draft-")
+    try:
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            suf = Path(name).suffix.lower()
+            if not suf or len(suf) > 8:
+                suf = ".m4a"
+            src = os.path.join(tmpdir, "in" + suf)
+            with open(src, "wb") as f:
+                f.write(path_or_bytes)
+        else:
+            src = str(path_or_bytes)
+        try:
+            audio = decode_audio(src, sampling_rate=16000)
+        except Exception as e:  # noqa: BLE001
+            raise AudioDecodeError(f"{type(e).__name__}: {str(e)[:160]}") from e
+        import numpy as np
+        wav_path = os.path.join(tmpdir, "in16k.wav")
+        pcm = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+            wf.writeframes((pcm * 32767.0).astype("<i2").tobytes())
+        dur = len(pcm) / 16000.0
+        jpath = os.path.join(tmpdir, "out.json")
+        cmd = [str(ts["bin"]), "--asr", str(ts["asr"]), "--vad", str(ts["vad"]),
+               "--audio", wav_path, "--lang", str(ts.get("lang") or "ko"),
+               "--beam", str(int(ts.get("beam") or TINYASR_BEAM)),
+               "--threads", str(int(ts.get("threads") or TINYASR_THREADS)), "--json", jpath]
+        if ts.get("para") and Path(str(ts["para"])).exists():
+            cmd += ["--para", str(ts["para"])]
+        terms = [h for h in (hot or []) if str(h).strip()]
+        if terms:
+            for h in terms:
+                cmd += ["--hot", str(h).strip()]
+            cmd += ["--hot-score", f"{score:g}"]
+        t0 = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TINYASR_DRAFT_TIMEOUT_SEC)
+        wall = time.time() - t0
+        if p.returncode != 0:
+            raise RuntimeError(f"tinyasr_cli 실패(rc={p.returncode}): {(p.stderr or '')[-300:]}")
+        words = []
+        try:
+            words = json.loads(Path(jpath).read_text(encoding="utf-8")) if Path(jpath).exists() else []
+        except Exception:
+            words = []
+        text, segs = tinyasr_words_to_text(words)
+        if not text:
+            text = (p.stdout or "").strip()
+        m = re.search(r"\[stats\] audio=([\d.]+)s load=([\d.]+)s decode=([\d.]+)s total=([\d.]+)s RTF=([\d.]+) speedup=([\d.]+)x threads=(\d+) beam=(\d+) peakRSS=([\d.]+)MB", p.stderr or "")
+        keys = ("audio_sec", "load_sec", "decode_sec", "total_sec", "rtf", "speedup", "threads", "beam", "peak_rss_mb")
+        stats = dict(zip(keys, [float(x) for x in m.groups()])) if m else {}
+        stats.update({"audio_sec": round(dur, 2), "wall_sec": round(wall, 2)})
+        return {
+            "ok": True, "text": text, "segments": segs, "stats": stats,
+            "engine": {"asr": "tinyasr", "model": "ko.tzf", "beam": int(ts.get("beam") or TINYASR_BEAM),
+                       "para": bool(ts.get("para") and Path(str(ts["para"])).exists()),
+                       "hotwords": terms, "hot_score": score, "hot_clamped": clamped},
+            "hot_score": score, "hot_clamped": clamped,
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def fast_draft(target, cfg: dict, out=None, hot: list[str] | None = None, hot_score: float | None = None) -> int:
+    """--fast-draft: 파일/폴더의 오디오를 TinyASR 로 빠르게 '초안'만 뽑는다. 읽기 전용·비파괴.
+    out 폴더를 주면 <이름>.draft.txt 로 저장(기본: 저장하지 않고 표준출력)."""
+    p = Path(str(target)).expanduser()
+    if p.is_dir():
+        items = sorted([x for x in p.iterdir() if x.is_file() and x.suffix.lower() in AUDIO_EXT])
+    elif p.is_file():
+        items = [p]
+    else:
+        log(f"fast-draft: 대상이 없습니다 — {p}")
+        return 2
+    if not items:
+        log(f"fast-draft: 오디오 파일이 없습니다 — {p}")
+        return 2
+    outdir = Path(str(out)).expanduser() if out else None
+    if outdir:
+        outdir.mkdir(parents=True, exist_ok=True)
+    rc = 0
+    for it in items:
+        log(f"== fast-draft: {it.name} ({it.stat().st_size / 1e6:.2f} MB) ==")
+        try:
+            r = transcribe_tinyasr_draft(str(it), cfg, name=it.name, hot=hot, hot_score=hot_score)
+        except Exception as e:  # noqa: BLE001
+            log(f"  ! 초안 실패: {type(e).__name__}: {str(e)[:200]}")
+            rc = 1
+            continue
+        st = r["stats"]
+        head = (f"[fast-draft] {it.name} · audio={st.get('audio_sec')}s · total={st.get('total_sec')}s · "
+                f"{st.get('speedup', 0):.1f}× · beam={int(st.get('beam') or 0)} · 문장 {len(r['segments'])} · 글자 {len(re.sub(r'\s', '', r['text']))}")
+        if r["hot_score"] and r["segments"] is not None and (hot or []):
+            head += f" · hot_score={r['hot_score']:g}"
+        print(head, flush=True)
+        print(r["text"], flush=True)
+        print("", flush=True)
+        if outdir:
+            (outdir / f"{it.stem}.draft.txt").write_text(head + "\n\n" + r["text"] + "\n", encoding="utf-8")
+    log(f"fast-draft 완료: {len(items)}건")
+    return rc
+
+
 def gemini_generate(parts: list, cfg: dict, json_mode: bool = False, model: str | None = None) -> str:
     key = os.environ.get(cfg["summary"]["api_key_env"]) or cfg["summary"].get("api_key")
     mdl = model or cfg["summary"]["model"]
@@ -3472,6 +3688,11 @@ def main() -> None:
     ap.add_argument("--diarize", action="store_true", help="다시 요약할 때 화자도 다시 추정")
     ap.add_argument("--self-test", action="store_true", help="엔진 없이 파이프라인 로직만 검사")
     ap.add_argument("--harvest-voice", action="store_true", help="앱에서 붙인 화자 이름으로 목소리 색인 갱신")
+    ap.add_argument("--fast-draft", metavar="PATH", default=None,
+                    help="TinyASR(beam=4+tinypar)로 오디오 파일·폴더의 '초안'만 빠르게 뽑는다(기존 전사·드라이브·JSON 무변경, 비파괴)")
+    ap.add_argument("--out", type=Path, default=None, help="--fast-draft 초안을 <이름>.draft.txt 로 저장할 폴더(선택)")
+    ap.add_argument("--hot", action="append", default=None, help="--fast-draft 핫워드(용어마다 한 번씩 반복 지정)")
+    ap.add_argument("--hot-score", type=float, default=None, help="--fast-draft 핫워드 score (안전 상한 3.0 으로 자동 클램프)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -3483,6 +3704,9 @@ def main() -> None:
         cfg["asr"]["engine"] = args.engine
     if args.model:
         cfg["asr"]["whisper_model"] = args.model
+
+    if args.fast_draft:
+        sys.exit(fast_draft(args.fast_draft, cfg, out=args.out, hot=args.hot, hot_score=args.hot_score))
 
     if args.self_test:
         self_test(cfg)

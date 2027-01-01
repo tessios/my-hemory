@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hemory · 즉시 미리보기 테스트 (로컬 0원 · 베타)</title>
+<style>
+  :root{--ink:#111;--muted:#8a8a8a;--line:#e6e6e6;--chip:#f2f2f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px 18px calc(28px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",system-ui,sans-serif;color:var(--ink);background:#fff;-webkit-text-size-adjust:100%}
+  h1{font-size:19px;letter-spacing:-.02em;margin:0 0 4px}
+  p.sub{margin:0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.55}
+  .card{border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;padding:5px 0}
+  .row b{font-weight:600}
+  .val{font-variant-numeric:tabular-nums;color:#333;text-align:right}
+  button,label.file{display:block;width:100%;font:inherit;font-size:13.5px;font-weight:600;border-radius:12px;padding:11px 14px;border:1px solid var(--line);background:#fff;color:var(--ink);text-align:center;margin-top:8px;cursor:pointer}
+  button.primary{background:#111;color:#fff;border-color:#111}
+  button:disabled{opacity:.45}
+  label.file input{display:none}
+  #status{font-size:12.5px;color:#333;min-height:18px;margin:10px 0 0;line-height:1.5}
+  progress{width:100%;height:8px;margin-top:8px}
+  #out{white-space:pre-wrap;font-size:14.5px;line-height:1.65;margin-top:10px}
+  #meta{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5}
+  .note{font-size:11.5px;color:var(--muted);line-height:1.6;margin:12px 0 0}
+  .note a{color:var(--muted)}
+  .back{display:inline-block;margin-bottom:14px;font-size:12.5px;color:var(--muted);text-decoration:none}
+</style>
+</head>
+<body>
+<a class="back" href="../">← Hemory로</a>
+<h1>즉시 미리보기 테스트</h1>
+<p class="sub">오디오 파일 하나를 고르면 <b>이 기기(WebAssembly)</b> 안에서 TinyASR 한국어 모델로 초안을 뽑습니다. 소리는 어디로도 보내지 않고, 처음 한 번만 모델(38.6 MiB)을 내려받아 캐시합니다.</p>
+
+<div class="card">
+  <div class="row"><span>브라우저 지원</span><b id="sup">—</b></div>
+  <div class="row"><span>모델 캐시</span><span class="val" id="cache">확인 중…</span></div>
+  <label class="file primary" id="picklabel">오디오 파일 고르기 (m4a · mp3 · wav · mp4)
+    <input id="file" type="file" accept="audio/*,video/mp4,.m4a,.mp3,.wav,.aac,.mp4">
+  </label>
+  <button id="clear" type="button">모델 캐시 지우기</button>
+  <div id="status">파일을 고르면 시작합니다.</div>
+  <progress id="bar" value="0" max="1" hidden></progress>
+  <div id="meta"></div>
+  <div id="out"></div>
+</div>
+
+<p class="note">베타 — 조용한 다화자 녹음에서는 말 구간을 크게 빠뜨릴 수 있습니다(2027-01-01 실녹음 3건 재검증: 조용한 대화 누락 41%·87%, 회의 26%). 초안은 저장되지 않으며 최종 전사는 맥 파이프라인이 합니다.<br>
+엔진 <b>TinyASR</b> — Apache-2.0 · <a href="https://github.com/dkaraush/tinyasr" target="_blank" rel="noopener">dkaraush/tinyasr</a> (커밋 388ffb2) · <a href="../wasm/LICENSE-tinyasr.txt" target="_blank" rel="noopener">LICENSE 전문</a></p>
+
+<script type="module">
+import { tinyPreview, tinyModelStatus, tinyClearModelCache, tinyReset, tinySupported, fmtMiB } from "../js/tinyasr.js";
+const $ = (id) => document.getElementById(id);
+const status = (s) => { $("status").textContent = s; };
+
+async function refreshCache() {
+  if (!tinySupported()) { $("sup").textContent = "지원 안 함"; $("cache").textContent = "—"; return; }
+  $("sup").textContent = "가능 (단일 스레드 WASM)";
+  const st = await tinyModelStatus();
+  $("cache").textContent = st.cached ? `${st.cached}/3 · ${fmtMiB(st.bytes)} 캐시됨` : "없음 (처음에 한 번 내려받음)";
+}
+refreshCache();
+
+$("clear").addEventListener("click", async () => {
+  const st = await tinyModelStatus();
+  const ok = st.cached ? await tinyClearModelCache() : false;
+  tinyReset();
+  await refreshCache();
+  status(ok ? "모델 캐시를 지웠습니다." : "지울 모델 캐시가 없습니다.");
+});
+
+let busy = false;
+$("file").addEventListener("change", async () => {
+  const f = $("file").files[0];
+  if (!f || busy) return;
+  busy = true; $("file").disabled = true; $("out").textContent = ""; $("meta").textContent = "";
+  $("bar").hidden = false; $("bar").value = 0;
+  const t0 = performance.now();
+  try {
+    const r = await tinyPreview(f, {
+      onStatus: (s) => status(s),
+      onProgress: (a, b) => { if (b === 1) $("bar").value = a; else { $("bar").value = a / b; status(`모델 내려받는 중… ${Math.round((a / b) * 100)}% (${fmtMiB(a)} / ${fmtMiB(b)})`); } },
+    });
+    $("bar").value = 1;
+    $("meta").textContent = `오디오 ${Math.round(r.meta.audioSec)}초${r.meta.truncated ? ` 중 앞 ${Math.round(r.meta.usedSec)}초만` : ""} · ${r.meta.sec}초 걸림${r.meta.speedup ? ` (${r.meta.speedup}× 실시간)` : ""} · 문장 ${r.meta.sentences} · 글자 ${r.meta.chars} · beam ${r.meta.beam}+문단 · 총 ${((performance.now() - t0) / 1000).toFixed(1)}초`;
+    $("out").textContent = r.text || "(인식된 말이 없습니다)";
+    status("끝났습니다 · 이 결과는 저장되지 않습니다.");
+    await refreshCache();
+  } catch (e) {
+    console.warn(e);
+    status("실패: " + (e.message || e));
+  } finally { busy = false; $("file").disabled = false; $("bar").hidden = true; }
+});
+</script>
+</body>
+</html>

@@ -28,12 +28,12 @@ const { TYPES: CFG_TYPES } = await import("../js/config.js");
 const RULES = { familySpeakers: ["가족A", "가족B"], workSpeakers: ["직장A", "직장B"] };
 
 /* ── 버전 ─────────────────────────────────────────────────── */
-test("버전 2.0.0 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
-  assert.equal(ver.version, "2.0.0");
-  assert.match(rd("sw.js"), /hemory-v2\.0\.0/);
-  assert.match(rd("js/config.js"), /version:\s*"2\.0\.0"/);
-  assert.match(rd("index.html"), /app\.js\?v=2\.0\.0/);
-  assert.match(rd("index.html"), /app\.css\?v=2\.0\.0/);
+test("버전 2.1.0 — version.json·서비스워커·config·index 가 함께 올라간다", () => {
+  assert.equal(ver.version, "2.1.0");
+  assert.match(rd("sw.js"), /hemory-v2\.1\.0/);
+  assert.match(rd("js/config.js"), /version:\s*"2\.1\.0"/);
+  assert.match(rd("index.html"), /app\.js\?v=2\.1\.0/);
+  assert.match(rd("index.html"), /app\.css\?v=2\.1\.0/);
 });
 
 test("TYPES 에 family(가족) 가 있고 라벨·워터마크가 있다", () => {

@@ -97,5 +97,16 @@
   "_comment_icloud": "iCloud Drive 의 hemory 폴더(아이폰 단축어)를 Drive _inbox 로 올리고 id·크기·md5 검증 뒤에만 iCloud 임시본을 지운다. 폴더가 없으면 아무 일도 하지 않는다. 짝이 되는 위치 sidecar(<녹음이름>.loc.json · .loc.txt · .txt)가 있으면 함께 올린다.",
   "_comment_split": "31분(1860초) 초과 녹음은 ffmpeg 로 30분(1800초) 조각(YYYYMMDD-HHMMSS_memo_partN)으로 나눈다. ffmpeg 경로는 비우면 자동 탐색.",
   "_comment_summary": "무료 티어는 모델당 하루 20회다 — fallback_models 를 서로 다른 모델로 두고, 호출마다 시작 모델을 돌려 쓴다.",
-  "_comment_diarization": "화자 추정은 호출을 한 번 더 쓴다(무료 티어에서 요약과 쿼터를 나눠 씀). 필요할 때만 gemini 로."
+  "_comment_diarization": "화자 추정은 호출을 한 번 더 쓴다(무료 티어에서 요약과 쿼터를 나눠 씀). 필요할 때만 gemini 로.",
+  "tinyasr": {
+    "bin": "~/hemory-pipeline/tinyasr/tinyasr_cli",
+    "asr": "~/hemory-pipeline/tinyasr/models/ko.tzf",
+    "vad": "~/hemory-pipeline/tinyasr/models/silero_vad.onnx",
+    "para": "~/hemory-pipeline/tinyasr/models/tinypar.tpar",
+    "lang": "ko",
+    "beam": 4,
+    "threads": 4,
+    "hot_score": 1.5
+  },
+  "_comment_tinyasr": "--fast-draft 전용(기본 전사 경로 무변경). TinyASR(Apache-2.0, dkaraush/tinyasr) 파일 모드 beam=4 + tinypar 로 오디오 파일·오디오 폴더의 '초안'만 빠르게 뽑는다. 핫워드 score 는 3.0 이 상한(6.0 이상은 출력 붕괴 — 2027-01-01 실측), 넘으면 자동으로 3.0 으로 자른다. 조용한 다화자 녹음에서는 누락이 크므로(s1 41%·s2 87%) 참고용이다."
 }
